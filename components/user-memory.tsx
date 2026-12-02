@@ -56,13 +56,6 @@ import {
 } from "@/components/ui/form";
 import { JsonDownload } from "@/components/json-download";
 
-import {
-  addProfile,
-  deleteProfile,
-  updateProfile,
-  deleteEvent,
-} from "@/api/models/memobase";
-
 import { toast } from "sonner";
 import type { MaintenanceStatus } from "@jianify/memoia";
 import { MaintenanceNotice } from "@/components/maintenance-status";
@@ -80,6 +73,7 @@ export function UserMemory({
   canAdd,
   canEdit,
   canDelete,
+  canEditEvents = true,
   canDownload,
   downloadFileName,
   manage,
@@ -96,9 +90,10 @@ export function UserMemory({
   canAdd?: boolean;
   canEdit?: boolean;
   canDelete?: boolean;
+  canEditEvents?: boolean;
   canDownload?: boolean;
   downloadFileName?: string;
-  manage?: (data: Record<string, string>) => Promise<{ code: number; message?: string }>;
+  manage: (data: Record<string, string>) => Promise<{ code: number; message?: string }>;
 }) {
   const t = useTranslations("memories");
   const [foldStatus, setFoldStatus] = useState<Record<string, boolean>>({});
@@ -106,7 +101,7 @@ export function UserMemory({
   const [eventContent, setEventContent] = useState("");
   const [eventOriginal, setEventOriginal] = useState({ title: "", content: "" });
 
-  const eventEditor = (event?: UserEvent) => manage && (
+  const eventEditor = (event?: UserEvent) => manage && canEditEvents && (
     <AlertDialog>
       <AlertDialogTrigger asChild>
         <Button variant="outline" size="sm" aria-label={event ? t("editEvent") : t("addEvent")}
@@ -326,7 +321,7 @@ export function UserMemory({
                             return;
                           }
                           setIsLoading(true);
-                          await (manage ? manage({ action: "addProfile", content, topic, sub_topic }) : addProfile(content, topic, sub_topic))
+                          await manage({ action: "addProfile", content, topic, sub_topic })
                             .then(handleMutationResponse)
                             .catch(handleMutationFailure)
                             .finally(() => {
@@ -472,12 +467,7 @@ export function UserMemory({
                                                     return;
                                                   }
                                                   setIsLoading(true);
-                                                  await (manage ? manage({ action: "updateProfile", id, content, topic, sub_topic }) : updateProfile(
-                                                    id,
-                                                    content,
-                                                    topic,
-                                                    sub_topic
-                                                  ))
+                                                  await manage({ action: "updateProfile", id, content, topic, sub_topic })
                                                     .then(handleMutationResponse)
                                                     .catch(handleMutationFailure)
                                                     .finally(() => {
@@ -520,7 +510,7 @@ export function UserMemory({
                                               <AlertDialogAction
                                                 onClick={async () => {
                                                   setIsLoading(true);
-                                                  await (manage ? manage({ action: "deleteProfile", id: profile.id }) : deleteProfile(profile.id))
+                                                  await manage({ action: "deleteProfile", id: profile.id })
                                                     .then(handleMutationResponse)
                                                     .catch(handleMutationFailure)
                                                     .finally(() => {
@@ -604,7 +594,7 @@ export function UserMemory({
                                 <AlertDialogAction
                                   onClick={async () => {
                                     setIsLoading(true);
-                                    await (manage ? manage({ action: "deleteEvent", id: event.id }) : deleteEvent(event.id))
+                                    await manage({ action: "deleteEvent", id: event.id })
                                       .then(handleMutationResponse)
                                       .catch(handleMutationFailure)
                                       .finally(() => {

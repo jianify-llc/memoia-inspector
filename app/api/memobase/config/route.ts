@@ -1,3 +1,4 @@
+import { requestProjectScope } from "@/lib/project-scope";
 import { memoiaApiError } from "@/lib/memoia-api-response";
 import { createApiResponse, createApiError } from "@/lib/api-response";
 
@@ -9,9 +10,9 @@ import { readJsonObject } from "@/lib/json-body";
  * 获取项目配置
  * @returns 项目配置
  */
-export async function GET() {
+export async function GET(req: Request) {
   try {
-    const client = await memoiaClient();
+    const client = await memoiaClient(requestProjectScope(req));
     if (!client) return createApiError("Unauthorized", 401);
     const { profile_config: config } = await client.getConfig();
 
@@ -35,7 +36,7 @@ export async function PUT(req: Request) {
   }
 
   try {
-    const client = await memoiaClient();
+    const client = await memoiaClient(requestProjectScope(req));
     if (!client) return createApiError("Unauthorized", 401);
     await client.updateConfig({ profile_config: config });
   } catch (e) {

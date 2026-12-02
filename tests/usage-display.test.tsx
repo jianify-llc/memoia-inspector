@@ -57,7 +57,7 @@ it("aborts and ignores late statistics from the previously selected project", as
   api.usage.mockResolvedValue(response([{ ...day(), total_input_token: 20 }]));
   const mounted = render(view());
   await waitFor(() => expect(api.usage).toHaveBeenCalledTimes(1));
-  const signal = api.usage.mock.calls[0][1] as AbortSignal;
+  const signal = api.usage.mock.calls[0][2] as AbortSignal;
   mounted.rerender(view("second-fixture"));
   await screen.findByRole("button", { name: /Token Usage 7d 20/ });
   expect(signal.aborted).toBe(true);

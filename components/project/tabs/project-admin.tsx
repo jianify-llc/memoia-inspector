@@ -15,7 +15,9 @@ import { toast } from "sonner";
 type Confirmation = { project: ManagedProject } | { key: Keys["keys"][number] };
 
 /** The API owns authorization. Tokens returned on creation stay in this mounted view only. */
-export default function ProjectAdmin() {
+export default function ProjectAdmin({ project }: { project: { endpoint_url: string; project_id?: string } }) {
+  const endpoint = project.endpoint_url;
+  const projectIdScope = project.project_id || "";
   const t = useTranslations("projectAdmin");
   const [projects, setProjects] = useState<ManagedProject[]>([]);
   const [keys, setKeys] = useState<Keys["keys"]>([]);
@@ -38,8 +40,8 @@ export default function ProjectAdmin() {
     const controller = new AbortController();
     setLoading(true); setError(false); setProjects([]); setKeys([]);
     void Promise.all([
-      listProjects(projectPage, controller.signal),
-      selected ? listKeys(selected, keyPage, controller.signal) : Promise.resolve(null),
+      listProjects({ endpoint, projectId: projectIdScope }, projectPage, controller.signal),
+      selected ? listKeys({ endpoint, projectId: projectIdScope }, selected, keyPage, controller.signal) : Promise.resolve(null),
     ]).then(([projectResponse, keyResponse]) => {
       if (controller.signal.aborted) return;
       if (projectResponse.code !== 0 || !projectResponse.data || (keyResponse && (keyResponse.code !== 0 || !keyResponse.data))) {
@@ -51,7 +53,7 @@ export default function ProjectAdmin() {
     }).catch(() => { if (!controller.signal.aborted) setError(true); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [projectPage, keyPage, selected, revision]);
+  }, [endpoint, projectIdScope, projectPage, keyPage, selected, revision]);
 
   const failed = (message: string) => {
     if (message === "OUTCOME_UNKNOWN") setUnknown(true);
@@ -60,7 +62,7 @@ export default function ProjectAdmin() {
   const addProject = async () => {
     setBusy(true);
     try {
-      const response = await createProject(projectId);
+      const response = await createProject({ endpoint, projectId: projectIdScope }, projectId);
       if (response.code !== 0 || !response.data) { failed(response.message); return; }
       setProjectId(""); setProjectPage(0); setRevision((value) => value + 1);
     } catch { failed("OUTCOME_UNKNOWN"); }
@@ -70,7 +72,7 @@ export default function ProjectAdmin() {
     if (!selected) return;
     setBusy(true); setIssued(null);
     try {
-      const response = await createKey(selected, { name: keyName, scopes, expires_at: expiry ? new Date(expiry).toISOString() : null });
+      const response = await createKey({ endpoint, projectId: projectIdScope }, selected, { name: keyName, scopes, expires_at: expiry ? new Date(expiry).toISOString() : null });
       if (response.code !== 0 || !response.data) { failed(response.message); return; }
       setIssued(response.data); setKeyName(""); setKeyPage(0); setRevision((value) => value + 1);
     } catch { failed("OUTCOME_UNKNOWN"); }
@@ -81,8 +83,8 @@ export default function ProjectAdmin() {
     setBusy(true);
     try {
       const response = "project" in confirmation
-        ? await updateProject(confirmation.project.project_id, { status: confirmation.project.status === "active" ? "suspended" : "active" })
-        : selected ? await revokeKey(selected, confirmation.key.key_id) : null;
+        ? await updateProject({ endpoint, projectId: projectIdScope }, confirmation.project.project_id, { status: confirmation.project.status === "active" ? "suspended" : "active" })
+        : selected ? await revokeKey({ endpoint, projectId: projectIdScope }, selected, confirmation.key.key_id) : null;
       if (!response || response.code !== 0) { failed(response?.message || t("failed")); return; }
       setRevision((value) => value + 1);
     } catch { failed("OUTCOME_UNKNOWN"); }

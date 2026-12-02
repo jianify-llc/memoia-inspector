@@ -1,3 +1,5 @@
+import { requestProjectScope } from "@/lib/project-scope";
+import { MemoiaError } from "@jianify/memoia";
 import { z } from "zod";
 import { memoiaApiError } from "@/lib/memoia-api-response";
 import { createApiResponse, createApiError } from "@/lib/api-response";
@@ -38,10 +40,13 @@ export async function DELETE(req: Request) {
   const originError = rejectCrossOriginMutation(req);
   if (originError) return originError;
   try {
-    const client = await memoiaClient();
+    const scope = requestProjectScope(req);
+    const client = await memoiaClient(scope);
     if (!client) return createApiError("Unauthorized", 401);
-    await client.forgetUser(await getMemoiaUser());
-    await clearMemoiaUser();
+    const uid = await getMemoiaUser(scope);
+    if (uid !== req.headers.get("x-memoia-user")) throw new MemoiaError("USER_CHANGED", 409, false);
+    await client.forgetUser(uid);
+    await clearMemoiaUser(scope);
   } catch (error: unknown) {
     return memoiaApiError(error);
   }
@@ -56,10 +61,13 @@ export async function POST(req: Request) {
   const body: unknown = await req.json().catch(() => null);
   if (!body || typeof body !== "object" || !("action" in body)) return createApiError("INVALID_INPUT", 400);
   const id = z.string().uuid().safeParse("id" in body ? body.id : null);
-  if (!id.success) return createApiError("INVALID_INPUT", 400);
+  if (!id.success || (body.action !== "prepare" && body.action !== "initialize")) return createApiError("INVALID_INPUT", 400);
   try {
-    if (body.action === "prepare") return createApiResponse({ id: await prepareMemoiaUser(id.data) });
-    if (body.action === "initialize") return createApiResponse({ id: await initializeMemoiaUser(id.data) });
+    const scope = requestProjectScope(req);
+    const client = await memoiaClient(scope);
+    if (!client) return createApiError("Unauthorized", 401);
+    if (body.action === "prepare") return createApiResponse({ id: await prepareMemoiaUser(id.data, scope) });
+    if (body.action === "initialize") return createApiResponse({ id: await initializeMemoiaUser(id.data, scope, client) });
     return createApiError("INVALID_INPUT", 400);
   } catch (error) {
     return memoiaApiError(error);

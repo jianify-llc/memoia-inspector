@@ -1,4 +1,5 @@
 import { getPlaygroundSigningKey } from "@/utils/memoia/project-credentials";
+import { requestProjectScope } from "@/lib/project-scope";
 import { MemoiaError, type Operation } from "@jianify/memoia";
 import { createApiResponse, createApiError } from "@/lib/api-response";
 import { memoiaClient, getMemoiaUser } from "@/utils/memoia/client";
@@ -18,12 +19,13 @@ export async function POST(req: Request) {
     return createApiError("Invalid Playground identity", 400);
   }
   try {
-    const client = await memoiaClient();
+    const scope = requestProjectScope(req);
+    const client = await memoiaClient(scope);
     if (!client) return createApiError("Unauthorized", 401);
-    const uid = await getMemoiaUser();
-    const [project, signingKey] = await Promise.all([client.getProjectIdentity(), getPlaygroundSigningKey()]);
+    const uid = await getMemoiaUser(scope);
+    const signingKey = await getPlaygroundSigningKey();
     try {
-      if (!readChain(chain_receipt, signingKey, { projectId: project.project_id, userId: uid, sessionId: session_id })) {
+      if (!readChain(chain_receipt, signingKey, { projectId: scope.projectId, userId: uid, sessionId: session_id })) {
         return createApiError("Invalid Playground receipt", 409);
       }
     } catch { return createApiError("Playground user or project changed", 409); }

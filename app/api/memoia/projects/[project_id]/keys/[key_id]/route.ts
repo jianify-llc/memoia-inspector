@@ -1,4 +1,5 @@
 import { createApiError, createApiResponse } from "@/lib/api-response";
+import { requestProjectScope } from "@/lib/project-scope";
 import { memoiaApiError } from "@/lib/memoia-api-response";
 import { memoiaClient } from "@/utils/memoia/client";
 import { rejectCrossOriginMutation } from "@/lib/mutation-origin";
@@ -7,7 +8,7 @@ export async function DELETE(_request: Request, { params }: { params: Promise<{ 
   const originError = rejectCrossOriginMutation(_request);
   if (originError) return originError;
   try {
-    const client = await memoiaClient();
+    const client = await memoiaClient(requestProjectScope(_request));
     if (!client) return createApiError("Project credentials are required", 401);
     const { project_id, key_id } = await params;
     await client.revokeKey(project_id, key_id);

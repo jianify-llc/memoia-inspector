@@ -26,10 +26,10 @@ import { useValidateConfigYaml } from "@/lib/validate-config-yaml";
 
 export default function Config({
   project,
-  onRefresh,
+  onSaved,
 }: {
   project: Project;
-  onRefresh: () => Promise<void>;
+  onSaved: (yaml: string) => void;
 }) {
   const { theme } = useTheme();
   const t = useTranslations("project.config");
@@ -43,22 +43,16 @@ export default function Config({
 
   const handleUpdate = async () => {
     setLoading(true);
-    let saved = false;
     try {
-      const res = await updateConfig(defaultConfigYaml);
+      const res = await updateConfig(defaultConfigYaml, { endpoint: project.endpoint_url, projectId: project.project_id || "" });
       if (res.code === 0) {
-        saved = true;
-        await onRefresh();
+        onSaved(defaultConfigYaml);
         toast.success(t("updateSuccess"));
       } else {
         toast.error(res.message || t("updateFailed"));
       }
     } catch {
-      if (saved) {
-        toast.warning(t("updateSavedRefreshFailed"));
-      } else {
-        toast.error(t("updateFailed"));
-      }
+      toast.error(t("updateFailed"));
     } finally {
       setLoading(false);
     }

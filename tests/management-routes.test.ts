@@ -33,7 +33,7 @@ describe("Typed SDK mutation acknowledgements", () => {
 
   it("does not report failed project-user deletion as success", async () => {
     sdk.forgetUser.mockRejectedValue(new Error("rejected"));
-    const response = await deleteProjectUser(new Request("http://localhost/api/memobase/user/u1", { method: "DELETE", headers: { origin: "http://localhost" } }), {
+    const response = await deleteProjectUser(new Request("http://localhost/api/memobase/user/u1", { method: "DELETE", headers: { origin: "http://localhost", "x-memoia-user": "playground-user" } }), {
       params: Promise.resolve({ uid: "u1" }),
     });
     expect(response.status).toBe(502);
@@ -42,7 +42,7 @@ describe("Typed SDK mutation acknowledgements", () => {
 
   it("keeps the playground user after failed deletion", async () => {
     sdk.forgetUser.mockRejectedValue(new Error("rejected"));
-    const response = await deletePlaygroundUser(new Request("http://localhost/api/memobase/user", { method: "DELETE", headers: { origin: "http://localhost" } }));
+    const response = await deletePlaygroundUser(new Request("http://localhost/api/memobase/user", { method: "DELETE", headers: { origin: "http://localhost", "x-memoia-user": "playground-user" } }));
     expect(response.status).toBe(502);
     expect((await response.json()).code).toBe(502);
     expect(sdk.clearMemoiaUser).not.toHaveBeenCalled();
@@ -50,7 +50,7 @@ describe("Typed SDK mutation acknowledgements", () => {
 
   it("clears the playground user only after confirmed deletion", async () => {
     sdk.forgetUser.mockResolvedValue({ user_id: "playground-user", forgotten: true });
-    const response = await deletePlaygroundUser(new Request("http://localhost/api/memobase/user", { method: "DELETE", headers: { origin: "http://localhost" } }));
+    const response = await deletePlaygroundUser(new Request("http://localhost/api/memobase/user", { method: "DELETE", headers: { origin: "http://localhost", "x-memoia-user": "playground-user" } }));
     expect(response.status).toBe(200);
     expect((await response.json()).code).toBe(0);
     expect(sdk.clearMemoiaUser).toHaveBeenCalledOnce();

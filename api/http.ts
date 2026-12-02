@@ -56,8 +56,8 @@ const service = {
     return await request("PUT", url, { body: data, headers });
   },
 
-  async patch<T = any>(url: string, data?: Record<string, any>): Promise<T> {
-    return await request("PATCH", url, { body: data });
+  async patch<T = any>(url: string, data?: Record<string, any>, headers?: HeadersInit): Promise<T> {
+    return await request("PATCH", url, { body: data, headers });
   },
 
   async delete<T = any>(url: string, data?: object, headers?: HeadersInit): Promise<T> {
