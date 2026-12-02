@@ -14,8 +14,6 @@ const sdk = vi.hoisted(() => ({
 vi.mock("@/utils/memoia/client", () => ({ memoiaClient: async () => sdk, getMemoiaUser: async () => "playground", clearMemoiaUser: sdk.clearUser }));
 import { DELETE as deleteUser } from "@/app/api/memobase/user/[uid]/route";
 import { DELETE as deletePlaygroundUser } from "@/app/api/memobase/user/route";
-import { DELETE as deleteProfile } from "@/app/api/memobase/profile/[profile_id]/route";
-import { DELETE as deleteEvent } from "@/app/api/memobase/event/[event_id]/route";
 import { DELETE as revokeKey } from "@/app/api/memoia/projects/[project_id]/keys/[key_id]/route";
 import { PUT as updateConfig } from "@/app/api/memobase/config/route";
 
@@ -32,8 +30,6 @@ beforeAll(async () => {
       const params = { params: Promise.resolve({ uid: "user", profile_id: "profile", event_id: "event", project_id: "project", key_id: "key" }) };
       const response = path === "/user" ? await deleteUser(request, params) :
         path === "/playground" ? await deletePlaygroundUser(request) :
-        path === "/profile" ? await deleteProfile(request, params) :
-        path === "/event" ? await deleteEvent(request, params) :
         path === "/key" ? await revokeKey(request, params) :
         await updateConfig(request);
       outgoing.writeHead(response.status, Object.fromEntries(response.headers));
@@ -57,10 +53,10 @@ beforeEach(() => {
 });
 const send = (path: string, method: "DELETE" | "POST" | "PUT", options: { body?: string | Record<string, unknown>; headers?: Record<string, string> } = {}) =>
   ofetch.raw(`${origin}${path}`, { method, retry: 0, ignoreResponseError: true, ...options,
-    headers: { origin, "sec-fetch-site": "same-origin", ...options.headers } });
+    headers: { origin, "sec-fetch-site": "same-origin", "x-memoia-user": "playground", ...options.headers } });
 
 describe("real Node → Next request → management route", () => {
-  it.each(["/user", "/playground", "/profile", "/event", "/key"])("accepts same-origin bodyless DELETE %s without inventing JSON", async (path) => {
+  it.each(["/user", "/playground", "/key"])("accepts same-origin bodyless DELETE %s without inventing JSON", async (path) => {
     const response = await send(path, "DELETE");
     expect(response.status).toBe(200);
     expect(response._data.code).toBe(0);
@@ -68,7 +64,7 @@ describe("real Node → Next request → management route", () => {
     const method = path === "/profile" ? sdk.deleteProfile : path === "/event" ? sdk.deleteEvent : path === "/key" ? sdk.revokeKey : sdk.forgetUser;
     expect(method).toHaveBeenCalledOnce();
   });
-  it.each(["/user", "/playground", "/profile", "/event", "/key"])("rejects cross-origin %s before any write", async (path) => {
+  it.each(["/user", "/playground", "/key"])("rejects cross-origin %s before any write", async (path) => {
     expect((await send(path, "DELETE", { headers: { origin: "https://other.example" } })).status).toBe(403);
     for (const call of [sdk.forgetUser, sdk.deleteProfile, sdk.deleteEvent, sdk.revokeKey, sdk.clearUser]) expect(call).not.toHaveBeenCalled();
   });

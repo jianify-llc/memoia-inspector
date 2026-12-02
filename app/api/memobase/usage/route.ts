@@ -1,3 +1,4 @@
+import { requestProjectScope } from "@/lib/project-scope";
 import { memoiaApiError } from "@/lib/memoia-api-response";
 import { createApiResponse, createApiError } from "@/lib/api-response";
 
@@ -12,7 +13,7 @@ export async function GET(req: Request) {
     const { searchParams } = new URL(req.url);
     const last_days = parseInt(searchParams.get("last_days") || "7");
 
-    const client = await memoiaClient();
+    const client = await memoiaClient(requestProjectScope(req));
     if (!client) return createApiError("Unauthorized", 401);
     const { usages } = await client.getUsage(last_days);
 

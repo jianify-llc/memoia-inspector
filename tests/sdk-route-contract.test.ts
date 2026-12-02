@@ -1,4 +1,4 @@
-vi.mock("@/lib/project-scope", () => ({ requestProjectScope: () => ({ endpoint: "https://memoia.example", projectId: "project-a" }) }));
+vi.mock("@/lib/project-scope", () => ({ requestProjectScope: () => ({ endpoint: "https://memoia.example", projectId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" }) }));
 import { beforeEach, expect, it, vi } from "vitest";
 
 const transport = vi.hoisted(() => vi.fn());
@@ -11,8 +11,10 @@ vi.mock("@/utils/memoia/client", async () => {
   };
 });
 import { GET as source } from "@/app/api/memoia/user/[uid]/sources/[source_id]/route";
-import { GET as profiles, POST as addProfile } from "@/app/api/memobase/profile/route";
-import { GET as maintenance } from "@/app/api/memobase/maintenance/route";
+import { GET as getMemories, POST as addProfile } from "@/app/api/memobase/user/[uid]/memories/route";
+const params = { params: Promise.resolve({ uid }) };
+const profiles = () => getMemories(new Request("http://localhost?part=profiles", { headers: { "x-memoia-endpoint": "https://contract.invalid", "x-memoia-project": "project" } }), params);
+const maintenance = () => getMemories(new Request("http://localhost?part=maintenance", { headers: { "x-memoia-endpoint": "https://contract.invalid", "x-memoia-project": "project" } }), params);
 import { POST as recoverMaintenance } from "@/app/api/memoia/user/[uid]/operations/route";
 import { POST as insert } from "@/app/api/memobase/insert/route";
 import { GET as usage } from "@/app/api/memobase/usage/route";
@@ -65,15 +67,15 @@ it("profile authentication failures retain their HTTP classification", async () 
 
 it("unknown profile creation is sent once and never reported as a rejection or success", async () => {
   transport.mockResolvedValue(Response.json({ detail: { code: "internal_error", retryable: true } }, { status: 500 }));
-  const result = await addProfile(new Request("http://localhost", { method: "POST", headers: { origin: "http://localhost", "content-type": "application/json" },
-    body: JSON.stringify({ content: "Kyoto hotel", topic: "travel", sub_topic: "hotel" }) }));
+  const result = await addProfile(new Request("http://localhost", { method: "POST", headers: { origin: "http://localhost", "content-type": "application/json", "x-memoia-endpoint": "https://contract.invalid", "x-memoia-project": "project" },
+    body: JSON.stringify({ action: "addProfile", content: "Kyoto hotel", topic: "travel", sub_topic: "hotel" }) }), params);
   expect(result.status).toBe(502);
   expect((await result.json()).message).toBe("OUTCOME_UNKNOWN");
   expect(transport).toHaveBeenCalledTimes(1);
 });
 
 it.each(["{", "null", '{"content":42,"topic":"travel","sub_topic":"hotel"}'])("malformed profile body is a controlled client error: %s", async body => {
-  const result = await addProfile(new Request("http://localhost", { method: "POST", headers: { origin: "http://localhost", "content-type": "application/json" }, body }));
+  const result = await addProfile(new Request("http://localhost", { method: "POST", headers: { origin: "http://localhost", "content-type": "application/json", "x-memoia-endpoint": "https://contract.invalid", "x-memoia-project": "project" }, body }), params);
   expect(result.status).toBe(400);
   expect(transport).not.toHaveBeenCalled();
 });
@@ -124,9 +126,7 @@ it("stages the session turn and seals its exact append without waiting for Fact 
   const append = { operation_id: "33333333-3333-4333-8333-333333333333", blob_id: sourceId, source_id: sourceId,
     kind: "append", status: "staged", result: null, error: null };
   const receipt = { ...append, operation_id: "44444444-4444-4444-8444-444444444444", kind: "fact_flush", status: "processing" };
-  transport.mockResolvedValueOnce(Response.json({ project_id: project }))
-    .mockResolvedValueOnce(Response.json(append, { status: 202 }))
-    .mockResolvedValueOnce(Response.json({ project_id: project }))
+  transport.mockResolvedValueOnce(Response.json(append, { status: 202 }))
     .mockResolvedValueOnce(Response.json(receipt, { status: 202 }));
   const signed = signChain({ projectId: project, userId: uid, sessionId: session }, "response", "a".repeat(64),
     [{ role: "user", content: "fixture" }], [], "fixture-only");
@@ -142,26 +142,24 @@ it("stages the session turn and seals its exact append without waiting for Fact 
   }));
   expect(sealed.status).toBe(202);
   expect((await sealed.json()).data).toEqual(receipt);
-  expect(transport).toHaveBeenCalledTimes(4);
-  const request = JSON.parse(String(transport.mock.calls[3][1].body));
+  expect(transport).toHaveBeenCalledTimes(2);
+  const request = JSON.parse(String(transport.mock.calls[1][1].body));
   expect(request).toEqual({ idempotency_key: `playground:fact:${append.operation_id}`, append_operation_ids: [append.operation_id] });
-  expect(String(transport.mock.calls[3][0])).toContain(`/blobs/${encodeURIComponent(sourceId)}/flush`);
+  expect(String(transport.mock.calls[1][0])).toContain(`/blobs/${encodeURIComponent(sourceId)}/flush`);
 });
 
-it("rejects a receipt from the previous user before any message write", async () => {
+it.each(["append", "append-status", "seal", "status", "retry"])("rejects a previous user receipt for %s before any operation", async action => {
   const session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   const project = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
   const signed = signChain({ projectId: project, userId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", sessionId: session },
     "response", "a".repeat(64), [{ role: "user", content: "fixture" }], [], "fixture-only");
-  transport.mockResolvedValueOnce(Response.json({ project_id: project }));
   const response = await insert(new Request("http://localhost", {
     method: "POST", headers: { origin: "http://localhost", "content-type": "application/json" },
-    body: JSON.stringify({ action: "append", session_id: session, chain_receipt: signed, idempotency_key: "fixed",
+    body: JSON.stringify({ action, session_id: session, chain_receipt: signed, idempotency_key: "fixed", append_operation_id: uid,
       messages: [{ role: "user", content: "fixture", created_at: "2026-04-03T00:00:00Z" }] }),
   }));
   expect(response.status).toBe(409);
-  expect(transport).toHaveBeenCalledTimes(1);
-  expect(String(transport.mock.calls[0][0]).endsWith("/api/project/identity")).toBe(true);
+  expect(transport).not.toHaveBeenCalled();
 });
 
 it("loads provenance containing the current append and Fact task through the real SDK", async () => {

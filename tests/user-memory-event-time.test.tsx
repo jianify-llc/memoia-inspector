@@ -17,7 +17,7 @@ describe("Event story occurrence time", () => {
       event_data: { title: "Hiking plan", content: "The trip was cancelled.", event_time },
     };
     render(<NextIntlClientProvider locale="en" timeZone="UTC" messages={messages}>
-      <UserMemory isLoading={false} setIsLoading={() => {}} profiles={[]} events={[event]} />
+      <UserMemory isLoading={false} setIsLoading={() => {}} profiles={[]} events={[event]} manage={async () => ({ code: 0 })} />
     </NextIntlClientProvider>);
     fireEvent.mouseDown(screen.getByRole("tab", { name: messages.memories.events }), { button: 0, ctrlKey: false });
     expect(screen.getByText("Hiking plan")).toBeTruthy();

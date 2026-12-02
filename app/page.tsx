@@ -36,7 +36,7 @@ export default function ProjectPage() {
       throw new Error("Project credentials are missing");
     }
 
-    const config = await getConfig();
+    const config = await getConfig({ endpoint: res.endpoint, projectId: res.projectId });
     if (config.code !== 0) {
       throw new Error(config.message);
     }
@@ -86,8 +86,11 @@ export default function ProjectPage() {
           {section.id === "apiKeys" && <ApiKeys project={project} />}
           {section.id === "users" && <Users project={project} />}
           {section.id === "usage" && <Usage project={project} />}
-          {section.id === "config" && <Config project={project} onRefresh={fetchProject} />}
-          {section.id === "projectAdmin" && <ProjectAdmin />}
+          {section.id === "config" && <Config key={JSON.stringify([project.endpoint_url, project.project_id])} project={project} onSaved={(yaml) => {
+            setProject(current => current && current.endpoint_url === project.endpoint_url && current.project_id === project.project_id
+              ? { ...current, config_yaml: yaml } : current);
+          }} />}
+          {section.id === "projectAdmin" && <ProjectAdmin key={`${project.endpoint_url}:${project.project_id}`} project={project} />}
           {section.id === "playground" && (
             <Playground key={project.endpoint_url + "|" + project.endpoint_token} project={project} />
           )}

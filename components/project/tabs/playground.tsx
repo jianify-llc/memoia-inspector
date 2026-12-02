@@ -1,11 +1,12 @@
 "use client";
 
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useState, useCallback, useEffect, useRef, useMemo } from "react";
 import { useTranslations } from "next-intl";
 
 import { AssistantRuntimeProvider } from "@assistant-ui/react";
 import { useDataStreamRuntime } from "@assistant-ui/react-data-stream";
 
+import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { AssistantSidebar } from "@/components/assistant-ui/assistant-sidebar";
 import { Thread } from "@/components/assistant-ui/thread";
@@ -14,9 +15,8 @@ import { UserMemory } from "@/components/user-memory";
 import { UserProfile, UserEvent } from "@/api/models/memobase";
 
 import {
-  getProfile,
-  getEvent,
-  getPlaygroundMaintenance,
+  getPlaygroundMemoryPart,
+  manageProjectUserMemory,
   getPlaygroundImportStatus,
   getPlaygroundAppendStatus,
   insertMessages,
@@ -35,6 +35,9 @@ export default function Playground({ project }: { project: Project }) {
   const t = useTranslations("project.playground");
   const tProject = useTranslations("project");
   const [isLoading, setIsLoading] = useState(false);
+  const userId = useRef<string | null>(null);
+  const memoryRefresh = useRef(0);
+  const projectScope = useMemo(() => ({ endpoint: project.endpoint_url, projectId: project.project_id || "" }), [project.endpoint_url, project.project_id]);
   // 相同挂载的重复初始化共用身份；项目切换或显式新用户才分配新 ID。
   const initializationIdentity = useRef({ projectId: project.endpoint_url, id: crypto.randomUUID() });
   if (initializationIdentity.current.projectId !== project.endpoint_url) {
@@ -56,6 +59,9 @@ export default function Playground({ project }: { project: Project }) {
   const [profiles, setProfiles] = useState<UserProfile[]>([]);
   const [events, setEvents] = useState<UserEvent[]>([]);
   const [maintenance, setMaintenance] = useState<MaintenanceStatus | null>(null);
+  const [ready, setReady] = useState(false);
+  const [initializing, setInitializing] = useState(false);
+  const [initializationFailed, setInitializationFailed] = useState(false);
   const [playgroundAvailable, setPlaygroundAvailable] = useState<boolean | null>(null);
   const chatApi = `${process.env["NEXT_PUBLIC_BASE_PATH"] || ""}/api/chat`;
 
@@ -63,6 +69,8 @@ export default function Playground({ project }: { project: Project }) {
     api: chatApi,
     sendExtraMessageFields: true,
     body: {
+      endpoint: projectScope.endpoint, projectId: projectScope.projectId,
+      get userId() { return userId.current; },
       get reference_tokens() { return [...referenceStore.values()]; },
       get session_id() { return chainSession.sessionId; },
       get request_id() { chainSession.requestId = crypto.randomUUID(); return chainSession.requestId; },
@@ -102,7 +110,7 @@ export default function Playground({ project }: { project: Project }) {
 
       const lastContent = message.content[message.content.length - 1];
       if (lastContent.type === "text") {
-        const identity = { sessionId: chainSession.sessionId, chainReceipt: receipt.chain_receipt, idempotencyKey: message.id };
+        const identity = { ...projectScope, sessionId: chainSession.sessionId, chainReceipt: receipt.chain_receipt, idempotencyKey: message.id };
         const messages = [
           { role: "user" as const, content: lastUserMessageRef.current, created_at: lastUserRecordedAt.current },
           { role: "assistant" as const, content: lastContent.text, created_at: message.createdAt.toISOString() },
@@ -177,60 +185,48 @@ export default function Playground({ project }: { project: Project }) {
     };
   }, [runtime]);
 
-  const fetchProfile = useCallback(async () => {
-    setIsLoading(true);
-    try {
-      const res = await getProfile();
-      if (res.code === 401) {
-        return;
-      }
-      if (res.code === 0) {
-        setProfiles(res.data || []);
-      } else {
-        toast.error(res.message || t("getRecordsFailed"));
-      }
-    } catch {
-      toast.error(t("getRecordsFailed"));
-    } finally {
-      setIsLoading(false);
-    }
-  }, [t]);
-
-  const fetchEvent = useCallback(async () => {
-    setIsLoading(true);
-    try {
-      const res = await getEvent();
-      if (res.code === 401) {
-        return;
-      }
-      if (res.code === 0) {
-        setEvents(res.data || []);
-      } else {
-        toast.error(res.message || t("getRecordsFailed"));
-      }
-    } catch {
-      toast.error(t("getRecordsFailed"));
-    } finally {
-      setIsLoading(false);
-    }
-  }, [t]);
-
   const refreshMemories = useCallback(async () => {
-    // Fact 回执后只刷新派生状态；维护失败不重新提交消息。
-    await Promise.all([fetchProfile(), fetchEvent()]);
-    try {
-      const result = await getPlaygroundMaintenance();
-      if (result.code !== 0 || !result.data) {
-        setMaintenance(null);
-        toast.error(result.message || t("getRecordsFailed"));
-        return;
+    if (!userId.current) return;
+    const scope = { ...projectScope, userId: userId.current };
+    const refresh = ++memoryRefresh.current;
+    // 列表完成后可再次刷新，旧一轮尚未完成的请求不能覆盖新一轮的提示或数据。
+    const isCurrentRefresh = () => memoryRefresh.current === refresh && userId.current === scope.userId;
+    setIsLoading(true);
+    const read = async <T,>(part: "profiles" | "events" | "maintenance", update: (value: T) => void, failure?: () => void) => {
+      try {
+        const result = await getPlaygroundMemoryPart<T>(scope, part);
+        if (result.code !== 0 || !result.data) throw new Error(result.message);
+        if (isCurrentRefresh()) update(result.data);
+      } catch {
+        if (isCurrentRefresh()) {
+          failure?.();
+          toast.error(t("getRecordsFailed"));
+        }
       }
-      setMaintenance(result.data);
+    };
+    const maintenanceRead = read<MaintenanceStatus>("maintenance", setMaintenance, () => setMaintenance(null));
+    await Promise.all([
+      read<UserProfile[]>("profiles", setProfiles),
+      read<UserEvent[]>("events", setEvents),
+    ]);
+    if (isCurrentRefresh()) setIsLoading(false);
+    await maintenanceRead;
+  }, [projectScope, t]);
+
+  const initialize = useCallback(async () => {
+    setInitializing(true);
+    setInitializationFailed(false);
+    try {
+      const result = await initializePlaygroundUser(initializationIdentity.current.id, projectScope);
+      if (result.code !== 0 || !result.data) throw new Error(result.message);
+      userId.current = result.data.id;
+      setReady(true);
+      await refreshMemories();
     } catch {
-      setMaintenance(null);
+      setInitializationFailed(true);
       toast.error(t("getRecordsFailed"));
-    }
-  }, [fetchProfile, fetchEvent, t]);
+    } finally { setInitializing(false); }
+  }, [projectScope, refreshMemories, t]);
 
   useEffect(() => {
     let active = true;
@@ -248,17 +244,8 @@ export default function Playground({ project }: { project: Project }) {
   }, [chatApi]);
 
   useEffect(() => {
-    if (!project || !playgroundAvailable) return;
-    const init = async () => {
-      const result = await initializePlaygroundUser(initializationIdentity.current.id);
-      if (result.code !== 0) {
-        toast.error(result.message === "OUTCOME_UNKNOWN" ? t("getRecordsFailed") : result.message || t("getRecordsFailed"));
-        return;
-      }
-      await refreshMemories();
-    };
-    init().catch(() => toast.error(t("getRecordsFailed")));
-  }, [refreshMemories, playgroundAvailable, project, t]);
+    if (playgroundAvailable) void initialize();
+  }, [initialize, playgroundAvailable]);
 
   if (playgroundAvailable !== true) {
     return (
@@ -268,6 +255,10 @@ export default function Playground({ project }: { project: Project }) {
         </CardContent>
       </Card>
     );
+  }
+
+  if (!ready) {
+    return <Card><CardContent role="status">{initializationFailed ? <Button disabled={initializing} onClick={() => void initialize()}>{tProject("retry")}</Button> : t("checking")}</CardContent></Card>;
   }
 
   return (
@@ -286,11 +277,14 @@ export default function Playground({ project }: { project: Project }) {
               }}
               onNewUser={async () => {
                 if (runtime.thread.getState().isRunning) runtime.thread.cancelRun();
-                const result = await deleteUser();
+                if (!userId.current) return;
+                const result = await deleteUser({ ...projectScope, userId: userId.current });
                 if (result.code !== 0) {
                   toast.error(result.message || t("getRecordsFailed"));
                   return;
                 }
+                userId.current = null;
+                setReady(false);
                 setProfiles([]);
                 setEvents([]);
                 setMaintenance(null);
@@ -299,13 +293,13 @@ export default function Playground({ project }: { project: Project }) {
                   project: project.endpoint_url, credential: project.endpoint_token };
                 runtime.thread.import({ messages: [] });
                 initializationIdentity.current = { projectId: project.endpoint_url, id: crypto.randomUUID() };
-                const initialized = await initializePlaygroundUser(initializationIdentity.current.id);
-                if (initialized.code !== 0) {
-                  toast.error(initialized.message || t("getRecordsFailed"));
-                  return;
-                }
-                await refreshMemories();
+                await initialize();
               }}
+              manage={async (data) => {
+                if (!userId.current) throw new Error("Playground user is not initialized");
+                return manageProjectUserMemory({ ...projectScope, userId: userId.current }, data);
+              }}
+              canEditEvents={false}
               canAdd
               canEdit
               canDelete

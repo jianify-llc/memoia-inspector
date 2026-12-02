@@ -42,15 +42,16 @@ export async function POST(req: Request) {
   catch { return new Response("Invalid Playground input", { status: 400 }); }
 
   try {
-    const client = await memoiaClient();
+    const { endpoint, projectId } = body.data;
+    if (typeof endpoint !== "string" || typeof projectId !== "string") return new Response("Project required", { status: 400 });
+    const client = await memoiaClient({ endpoint, projectId });
     if (!client) return new Response("Unauthorized", { status: 401 });
-    const uid = await getMemoiaUser();
-    const [project, , signingKey] = await Promise.all([client.getProjectIdentity(), client.getUser(uid), getPlaygroundSigningKey()]);
-    // Project scope comes from the authenticated Memoia receipt, never browser fields or URL alone.
-    if (!project.project_id) return new Response("Unauthorized", { status: 401 });
+    const uid = await getMemoiaUser({ endpoint, projectId });
+    if (uid !== body.data.userId) return new Response("User changed", { status: 409 });
+    const [, signingKey] = await Promise.all([client.getUser(uid), getPlaygroundSigningKey()]);
     let references;
     try {
-      references = verifyReferences(reference_tokens, signingKey, project.project_id, uid);
+      references = verifyReferences(reference_tokens, signingKey, projectId, uid);
       for (const user of history.users) {
         const reference = references.get(user.id);
         if (!reference && user !== history.users.at(-1)) {
@@ -65,7 +66,7 @@ export async function POST(req: Request) {
     if (!reference) {
       const [profileResult, eventResult] = await Promise.all([client.getProfiles(uid),
         client.getContext(uid, { query: history.lastText || null, max_token_size: 750 })]);
-      reference = { projectId: project.project_id, userId: uid, messageId: last.id, fingerprint: last.fingerprint,
+      reference = { projectId: projectId, userId: uid, messageId: last.id, fingerprint: last.fingerprint,
         recordedAt: last.recordedAt || new Date().toISOString(),
         profiles: profileResult.profiles.map(p => `${p.topic}::${p.sub_topic}: ${p.content}`).join("\n"), memories: eventResult.context };
       references.set(last.id, reference);
@@ -75,7 +76,7 @@ export async function POST(req: Request) {
     const model = process.env.OPENAI_MODEL;
     if (!model) return new Response("Playground model is not configured", { status: 503 });
     const cache = supportsPromptCache(model);
-    const scope = { projectId: project.project_id, userId: uid, sessionId: session_id };
+    const scope = { projectId: projectId, userId: uid, sessionId: session_id };
     let receipt;
     try { receipt = readChain(chain_receipt, signingKey, scope); }
     catch { return new Response("Invalid chain receipt", { status: 400 }); }
@@ -85,14 +86,13 @@ export async function POST(req: Request) {
     return playgroundStream((signal) => playgroundClient().responses.create({ model, stream: true, store: true,
       ...continuation, tools: modelTools,
       ...(cache ? { prompt_cache_options: { mode: "implicit", ttl: "30m" },
-        prompt_cache_key: playgroundCacheKey(project.project_id, uid, session_id) } : {}) }, { signal: AbortSignal.any([req.signal, signal]) }),
+        prompt_cache_key: playgroundCacheKey(projectId, uid, session_id) } : {}) }, { signal: AbortSignal.any([req.signal, signal]) }),
       { "x-last-user-message": encodeURIComponent(history.lastText),
       "x-last-user-recorded-at": reference.recordedAt, "x-playground-request": request_id }, { message_id: last.id, memoia_reference: referenceToken },
       (response) => ({ session_id, request_id, chain_receipt: signChain(scope, response.id, contextHash, full, response.output, signingKey) }));
   } catch (error) {
-    if (error instanceof MemoiaError && error.code === "ACCESS_REQUIRED") {
-      return new Response("Unauthorized", { status: 401 });
-    }
+    if (error instanceof MemoiaError && error.code === "ACCESS_REQUIRED") return new Response("Unauthorized", { status: 401 });
+    if (error instanceof MemoiaError && error.status === 409) return new Response("Project changed", { status: 409 });
     return new Response("Internal Server Error", { status: 500 });
   }
 }

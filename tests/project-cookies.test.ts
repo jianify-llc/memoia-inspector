@@ -1,5 +1,6 @@
 import { readProject as getProjectContext, clearProject as clearLocale, saveProject as setLocale } from "@/utils/memoia/project-actions";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { cookies, headers } from "next/headers";
@@ -8,7 +9,7 @@ import { GET as getUsers, POST } from "@/app/api/memobase/user/route";
 import { GET as getUserMemories, POST as manageUserMemory } from "@/app/api/memobase/user/[uid]/memories/route";
 import { DELETE as forgetProjectUser } from "@/app/api/memobase/user/[uid]/route";
 import { POST as deleteSourceMessages } from "@/app/api/memoia/user/[uid]/sources/[source_id]/messages/delete/route";
-import { memoiaClient, getMemoiaUser, prepareMemoiaUser, initializeMemoiaUser } from "@/utils/memoia/client";
+import { memoiaClient, getMemoiaUser as readScopedUser, prepareMemoiaUser as prepareScopedUser, initializeMemoiaUser as initializeScopedUser } from "@/utils/memoia/client";
 
 import { projectCredentials } from "@/utils/memoia/project-credentials";
 
@@ -16,6 +17,12 @@ vi.mock("next/headers", () => ({ cookies: vi.fn(), headers: vi.fn() }));
 vi.mock("@opennextjs/cloudflare", () => ({ getCloudflareContext: vi.fn() }));
 
 const values = new Map<string, string>();
+const scope = () => ({ endpoint: values.get("MEMOBASE_INSPECTOR_LOCALE")?.split("|")[0] || "worker", projectId: "project-a" });
+const userCookie = () => "MEMOBASE_INSPECTOR_USER_" + createHash("sha256").update(JSON.stringify([scope().endpoint, scope().projectId, ""])).digest("hex");
+const getMemoiaUser = () => readScopedUser(scope());
+const prepareMemoiaUser = (id: string) => prepareScopedUser(id, scope());
+const initializeMemoiaUser = async (id: string) => initializeScopedUser(id, scope(), (await memoiaClient())!);
+
 const setCookie = vi.fn((name: string, value: string) => { values.set(name, value); });
 const cookieStore = {
   get: (name: string) => values.has(name) ? { value: values.get(name) } : undefined,
@@ -83,45 +90,28 @@ describe("selected project and user memory", () => {
 });
 
 describe("project and playground cookie ownership", () => {
-  it("clears the old user when switching projects", async () => {
-    values.set("MEMOBASE_INSPECTOR_LOCALE", "https://one.example|token-one");
-    values.set("MEMOBASE_INSPECTOR_USER", "old-user");
+  it("keeps each project's identity isolated when switching connections", async () => {
+    await setLocale("https://one.example", "token-one");
+    const first = scope();
+    await prepareScopedUser("old-user", first);
     await setLocale("https://two.example", "token-two");
-    expect(values.get("MEMOBASE_INSPECTOR_LOCALE")).toBe("https://two.example|token-two");
-    expect(values.has("MEMOBASE_INSPECTOR_USER")).toBe(false);
-    expect(setCookie).toHaveBeenCalledWith(
-      "MEMOBASE_INSPECTOR_LOCALE",
-      "https://two.example|token-two",
-      expect.objectContaining({ httpOnly: true, sameSite: "lax", path: "/" })
-    );
+    await expect(getMemoiaUser()).rejects.toMatchObject({ code: "USER_NOT_INITIALIZED" });
+    await prepareMemoiaUser("new-user");
+    expect(await readScopedUser(first)).toBe("old-user");
+    expect(await getMemoiaUser()).toBe("new-user");
   });
 
-  it("clears a stale user when expired credentials are reconnected", async () => {
-    values.set("MEMOBASE_INSPECTOR_USER", "old-user");
-    await setLocale("https://two.example", "token-two");
-    expect(values.has("MEMOBASE_INSPECTOR_USER")).toBe(false);
-  });
-
-  it("does not create a user without project credentials", async () => {
-    values.set("MEMOBASE_INSPECTOR_USER", "old-user");
-    await expect(getMemoiaUser()).rejects.toMatchObject({ code: "PROJECT_REQUIRED", status: 401 });
-    expect(values.has("MEMOBASE_INSPECTOR_USER")).toBe(false);
-  });
-
-  it("clears both cookies when clearing the project", async () => {
-    values.set("MEMOBASE_INSPECTOR_LOCALE", "https://one.example|token-one");
-    values.set("MEMOBASE_INSPECTOR_USER", "old-user");
+  it("clears project credentials on disconnect", async () => {
+    await setLocale("https://one.example", "token-one");
     await clearLocale();
-    expect(values.size).toBe(0);
+    expect(await projectCredentials()).toBeNull();
   });
 
   it("rejects a cross-environment save and keeps the current project intact", async () => {
     vi.mocked(getCloudflareContext).mockReturnValue({ env: { MEMOIA: { fetch: vi.fn() } } } as never);
     await setLocale("worker", "test-key");
-    values.set("MEMOBASE_INSPECTOR_USER", "existing-user");
     await expect(setLocale("https://online.example", "online-key")).rejects.toMatchObject({ code: "INVALID_INPUT" });
     expect(await projectCredentials()).toEqual({ endpoint: "worker", key: "test-key" });
-    expect(await getMemoiaUser()).toBe("existing-user");
   });
 
   it("accepts the configured HTTP endpoint alongside the Worker", async () => {
@@ -144,31 +134,29 @@ describe("project and playground cookie ownership", () => {
     vi.stubEnv("MEMOIA_HTTP_ORIGIN", "https://test.example");
     values.set("MEMOBASE_INSPECTOR_LOCALE", "https://test.example|old-key");
     values.set("MEMOIA_INSPECTOR_CONNECTION", "https://online.example|other-key");
-    values.set("MEMOBASE_INSPECTOR_USER", "old-user");
+    values.set(userCookie(), "old-user");
     const transport = vi.fn(); vi.stubGlobal("fetch", transport);
     expect(await projectCredentials()).toBeNull();
-    expect((await getUsage(new Request("https://inspector.example/api/memobase/usage"))).status).toBe(401);
-    await expect(prepareMemoiaUser("new-user")).rejects.toMatchObject({ code: "PROJECT_REQUIRED" });
-    await expect(getMemoiaUser()).rejects.toMatchObject({ code: "PROJECT_REQUIRED" });
+    expect((await getUsage(new Request("https://inspector.example/api/memobase/usage", { headers: { "x-memoia-endpoint": "worker", "x-memoia-project": "project-a" } }))).status).toBe(401);
     expect(transport).not.toHaveBeenCalled();
   });
 
   it("disconnects a stale standalone cookie when the fixed environment changes", async () => {
     vi.stubEnv("MEMOIA_HTTP_ORIGIN", "https://production.example");
     values.set("MEMOBASE_INSPECTOR_LOCALE", "https://test.example|old-key");
-    values.set("MEMOBASE_INSPECTOR_USER", "old-user");
+    values.set(userCookie(), "old-user");
     const transport = vi.fn(); vi.stubGlobal("fetch", transport);
     expect(await projectCredentials()).toBeNull();
-    expect((await getUsage(new Request("https://inspector.example/api/memobase/usage"))).status).toBe(401);
+    expect((await getUsage(new Request("https://inspector.example/api/memobase/usage", { headers: { "x-memoia-endpoint": "worker", "x-memoia-project": "project-a" } }))).status).toBe(401);
     expect(transport).not.toHaveBeenCalled();
   });
 
   it("routes the Test project SDK request only through the binding", async () => {
     const networkFetch = vi.fn(); vi.stubGlobal("fetch", networkFetch);
-    const boundFetch = vi.fn().mockResolvedValue(Response.json({ usages: [] }));
+    const boundFetch = vi.fn().mockResolvedValueOnce(Response.json({ project_id: "project-a" })).mockResolvedValueOnce(Response.json({ usages: [] }));
     vi.mocked(getCloudflareContext).mockReturnValue({ env: { MEMOIA: { fetch: boundFetch } } } as never);
     await setLocale("worker", "test-key");
-    expect((await getUsage(new Request("https://inspector.example/api/memobase/usage"))).status).toBe(200);
+    expect((await getUsage(new Request("https://inspector.example/api/memobase/usage", { headers: { "x-memoia-endpoint": "worker", "x-memoia-project": "project-a" } }))).status).toBe(200);
     expect(boundFetch).toHaveBeenCalledWith(expect.stringContaining("https://memoia.invalid/api/project/usage"), expect.objectContaining({
       headers: expect.objectContaining({ Authorization: "Bearer test-key" }),
     }));
@@ -219,7 +207,7 @@ it.each(["unknown", "conflict"])("%s create is confirmed only by reading its sta
 
 it("project or user changes reject stale initialization before network I/O", async () => {
   values.set("MEMOBASE_INSPECTOR_LOCALE", "https://fixture.invalid|fixture-only");
-  values.set("MEMOBASE_INSPECTOR_USER", "22222222-2222-4222-8222-222222222222");
+  values.set(userCookie(), "22222222-2222-4222-8222-222222222222");
   const transport = vi.fn(); vi.stubGlobal("fetch", transport);
   await expect(initializeMemoiaUser(uid)).rejects.toMatchObject({ code: "USER_CHANGED" });
   expect(transport).not.toHaveBeenCalled();
@@ -232,21 +220,22 @@ it.each(["{", "null", '{"action":"prepare","id":"not-an-id"}', '{"action":"unkno
   const response = await POST(new Request("https://inspector.example/api/memobase/user", { method: "POST", headers: { origin: "https://inspector.example", "content-type": "application/json" }, body }));
   expect(response.status).toBe(400);
   expect(transport).not.toHaveBeenCalled();
-  expect(values.has("MEMOBASE_INSPECTOR_USER")).toBe(false);
+  expect(values.has(userCookie())).toBe(false);
 });
 
 it("prepare acknowledges the cookie before initialize can issue a remote write", async () => {
   values.set("MEMOBASE_INSPECTOR_LOCALE", "https://fixture.invalid|fixture-only");
   const transport = vi.fn(); vi.stubGlobal("fetch", transport);
-  const request = (action: string) => new Request("https://inspector.example/api/memobase/user", { method: "POST", headers: { origin: "https://inspector.example", "content-type": "application/json" }, body: JSON.stringify({ action, id: uid }) });
+  const request = (action: string) => new Request("https://inspector.example/api/memobase/user", { method: "POST", headers: { origin: "https://inspector.example", "content-type": "application/json", "x-memoia-endpoint": "https://fixture.invalid", "x-memoia-project": "project-a" }, body: JSON.stringify({ action, id: uid }) });
+  transport.mockImplementation(async () => Response.json({ project_id: "project-a" }));
   expect((await POST(request("initialize"))).status).toBe(409);
-  expect(transport).not.toHaveBeenCalled();
+  expect(transport).toHaveBeenCalledTimes(1);
   expect((await POST(request("prepare"))).status).toBe(200);
-  expect(values.get("MEMOBASE_INSPECTOR_USER")).toBe(uid);
-  expect(transport).not.toHaveBeenCalled();
-  transport.mockResolvedValueOnce(missing()).mockResolvedValueOnce(Response.json({ id: uid }, { status: 201 }));
+  expect(values.get(userCookie())).toBe(uid);
+  expect(transport).toHaveBeenCalledTimes(2);
+  transport.mockResolvedValueOnce(Response.json({ project_id: "project-a" })).mockResolvedValueOnce(missing()).mockResolvedValueOnce(Response.json({ id: uid }, { status: 201 }));
   expect((await POST(request("initialize"))).status).toBe(200);
-  expect(transport.mock.calls.map(([, options]) => options.method)).toEqual(["GET", "POST"]);
+  expect(transport.mock.calls.map(([, options]) => options.method)).toEqual(["GET", "GET", "GET", "GET", "POST"]);
 });
 
 
@@ -296,7 +285,7 @@ describe("Access-managed project", () => {
   it("fails closed without an Access assertion or Service Binding, even with a project cookie", async () => {
     values.set("MEMOIA_INSPECTOR_CONNECTION", "worker|manual-key");
     await expect(getProjectContext()).rejects.toMatchObject({ status: 401 });
-    expect((await getUsage(new Request("https://inspector.example/api/memobase/usage"))).status).toBe(401);
+    expect((await getUsage(new Request("https://inspector.example/api/memobase/usage", { headers: { "x-memoia-endpoint": "worker", "x-memoia-project": "project-a" } }))).status).toBe(401);
     vi.mocked(getCloudflareContext).mockReturnValue({ env: {} } as never);
     await expect(getProjectContext()).rejects.toMatchObject({ status: 503 });
     vi.mocked(getCloudflareContext).mockReturnValue({ env: { MEMOIA: { fetch: bindingFetch } } } as never);
@@ -337,4 +326,89 @@ describe("Access-managed project", () => {
     setAssertion(await assertion({ subject: "second-operator" }));
     await expect(getMemoiaUser()).rejects.toMatchObject({ code: "USER_NOT_INITIALIZED" });
   });
+});
+it("rejects stale config and all Playground phases before writing to a different project with the same user", async () => {
+  const { PUT: saveConfig } = await import("@/app/api/memobase/config/route");
+  const { DELETE: reset } = await import("@/app/api/memobase/user/route");
+  const { POST: saveTurn } = await import("@/app/api/memobase/insert/route");
+  values.set("MEMOBASE_INSPECTOR_LOCALE", "https://fixture.invalid|fixture-only");
+  values.set(userCookie(), uid);
+  const transport = vi.fn().mockImplementation(async () => Response.json({ project_id: "project-b" }));
+  vi.stubGlobal("fetch", transport);
+  const headers = { origin: "https://inspector.example", "content-type": "application/json", "x-memoia-endpoint": "https://fixture.invalid", "x-memoia-project": "project-a", "x-memoia-user": uid };
+  const request = (body: object, method = "POST") => new Request("https://inspector.example/api", { method, headers, body: JSON.stringify(body) });
+  expect((await saveConfig(request({ config: "old page" }, "PUT"))).status).toBe(409);
+  expect((await POST(request({ action: "prepare", id: uid }))).status).toBe(409);
+  expect((await POST(request({ action: "initialize", id: uid }))).status).toBe(409);
+  expect((await reset(new Request("https://inspector.example/api", { method: "DELETE", headers }))).status).toBe(409);
+  for (const action of ["append", "append-status", "seal", "status", "retry"]) {
+    expect((await saveTurn(request({ action, session_id: uid, idempotency_key: "fixed", append_operation_id: uid }))).status).toBe(409);
+  }
+  expect(values.get(userCookie())).toBe(uid);
+  expect(transport).toHaveBeenCalledTimes(9);
+  expect(transport.mock.calls.every(([, options]) => options.method === "GET")).toBe(true);
+});
+
+it("rejects reset when the same project now has a different Playground user", async () => {
+  const { DELETE: reset } = await import("@/app/api/memobase/user/route");
+  values.set("MEMOBASE_INSPECTOR_LOCALE", "https://fixture.invalid|fixture-only");
+  values.set(userCookie(), "22222222-2222-4222-8222-222222222222");
+  const transport = vi.fn().mockResolvedValue(Response.json({ project_id: "project-a" })); vi.stubGlobal("fetch", transport);
+  const response = await reset(new Request("https://inspector.example/api", { method: "DELETE", headers: { origin: "https://inspector.example", "x-memoia-endpoint": "https://fixture.invalid", "x-memoia-project": "project-a", "x-memoia-user": uid } }));
+  expect(response.status).toBe(409);
+  expect(transport).toHaveBeenCalledTimes(1);
+  expect(values.get(userCookie())).not.toBe(uid);
+});
+
+
+it("rejects the first chat from a stale project before reading the user or invoking the model", async () => {
+  const { POST: chat } = await import("@/app/api/chat/route");
+  values.set("MEMOBASE_INSPECTOR_LOCALE", "https://fixture.invalid|fixture-only");
+  values.set(userCookie(), uid);
+  vi.stubEnv("OPENAI_API_KEY", "fixture"); vi.stubEnv("OPENAI_BASE_URL", "https://provider.invalid"); vi.stubEnv("OPENAI_MODEL", "fixture");
+  const transport = vi.fn().mockImplementation(async () => Response.json({ project_id: "project-b" })); vi.stubGlobal("fetch", transport);
+  const response = await chat(new Request("https://inspector.example/api/chat", { method: "POST", headers: { origin: "https://inspector.example", "content-type": "application/json" }, body: JSON.stringify({ endpoint: "https://fixture.invalid", projectId: "project-a", userId: uid, session_id: uid, request_id: uid, messages: [{ role: "user", content: "hello", unstable_id: "m1" }] }) }));
+  expect(response.status).toBe(409);
+  expect(transport).toHaveBeenCalledTimes(1);
+  expect(String(transport.mock.calls[0][0])).toContain("/api/project/identity");
+});
+
+
+it("binds project administration to the displayed root connection while keeping the explicit target", async () => {
+  const { PATCH } = await import("@/app/api/memoia/projects/[project_id]/route");
+  values.set("MEMOBASE_INSPECTOR_LOCALE", "https://b.example|fixture");
+  const transport = vi.fn().mockImplementation(async () => Response.json({ project_id: "__root__" })); vi.stubGlobal("fetch", transport);
+  const params = { params: Promise.resolve({ project_id: "shared-target" }) };
+  const request = (endpoint: string) => new Request("https://inspector.example/api", { method: "PATCH", headers: { origin: "https://inspector.example", "content-type": "application/json", "x-memoia-endpoint": endpoint, "x-memoia-project": "__root__" }, body: JSON.stringify({ status: "suspended" }) });
+  expect((await PATCH(request("https://a.example"), params)).status).toBe(409);
+  expect(transport).not.toHaveBeenCalled();
+  transport.mockImplementation(async (_url, options) => options.method === "GET" ? Response.json({ project_id: "__root__" }) : Response.json({ project_id: "shared-target", status: "suspended", created_at: "2026-01-01T00:00:00Z" }));
+  expect((await PATCH(request("https://b.example"), params)).status).toBe(200);
+  expect(transport).toHaveBeenCalledTimes(2);
+  expect(String(transport.mock.calls[1][0])).toContain("/api/projects/shared-target");
+  expect(transport.mock.calls[1][1].method).toBe("PATCH");
+});
+
+
+it("a late reset response deletes only its initiating project's identity cookie", async () => {
+  const { DELETE: reset } = await import("@/app/api/memobase/user/route");
+  const first = { endpoint: "https://a.example", projectId: "project-a" };
+  const second = { endpoint: "https://b.example", projectId: "project-b" };
+  await setLocale(first.endpoint, "token-a");
+  await prepareScopedUser(uid, first);
+  let finishReset!: (response: Response) => void;
+  const transport = vi.fn().mockResolvedValueOnce(Response.json({ project_id: first.projectId }))
+    .mockImplementationOnce(() => new Promise<Response>(resolve => { finishReset = resolve; }));
+  vi.stubGlobal("fetch", transport);
+  const pending = reset(new Request("https://inspector.example/api/memobase/user", { method: "DELETE", headers: {
+    origin: "https://inspector.example", "x-memoia-endpoint": first.endpoint, "x-memoia-project": first.projectId, "x-memoia-user": uid,
+  } }));
+  await vi.waitFor(() => expect(finishReset).toBeTypeOf("function"));
+  await setLocale(second.endpoint, "token-b");
+  const secondUser = "22222222-2222-4222-8222-222222222222";
+  await prepareScopedUser(secondUser, second);
+  finishReset(Response.json({ user_id: uid, forgotten: true }));
+  expect((await pending).status).toBe(200);
+  await expect(readScopedUser(first)).rejects.toMatchObject({ code: "USER_NOT_INITIALIZED" });
+  expect(await readScopedUser(second)).toBe(secondUser);
 });

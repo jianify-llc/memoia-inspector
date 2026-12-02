@@ -25,6 +25,10 @@ export async function GET(req: Request, { params }: { params: Promise<{ uid: str
   try {
     const client = await memoiaClient(expected);
     if (!client) return createApiError("Unauthorized", 401);
+    const part = new URL(req.url).searchParams.get("part");
+    if (part === "profiles") return createApiResponse((await client.getProfiles(uid)).profiles);
+    if (part === "events") return createApiResponse((await client.getEvents(uid)).events);
+    if (part === "maintenance") return createApiResponse(await client.getMaintenance(uid));
     const [profileResult, eventResult, maintenance] = await Promise.all([client.getProfiles(uid), client.getEvents(uid), client.getMaintenance(uid)]);
     const profiles = profileResult.profiles;
     const events = eventResult.events;

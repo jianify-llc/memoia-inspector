@@ -1,4 +1,5 @@
 vi.mock("@/utils/memoia/project-credentials", () => ({ getPlaygroundSigningKey: async () => "fixture" }));
+vi.mock("@/lib/project-scope", () => ({ requestProjectScope: () => ({ endpoint: "https://memoia.example", projectId: "project" }) }));
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -55,7 +56,7 @@ describe("Cookie-backed mutation boundary", () => {
     factory.client.mockResolvedValue({ importBlob, getProjectIdentity: async () => ({ project_id: "project" }) });
     factory.user.mockResolvedValue("playground-user");
     const insert = await import("@/app/api/memobase/insert/route");
-    const response = await insert.POST(request({ origin: "https://inspector.example", "content-type": "application/json" },
+    const response = await insert.POST(request({ origin: "https://inspector.example", "content-type": "application/json", "x-memoia-user": "playground-user" },
       JSON.stringify({ action: "append", session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", idempotency_key: "turn-1", messages: [{ role: "user", content: "I enjoy chess", created_at: "2026-10-06T00:00:00Z" }] })));
     expect(response.status).toBe(409);
     expect(importBlob).not.toHaveBeenCalled();
@@ -64,14 +65,14 @@ describe("Cookie-backed mutation boundary", () => {
     factory.client.mockResolvedValue({ importBlob: vi.fn() });
     factory.user.mockResolvedValue("playground-user");
     const insert = await import("@/app/api/memobase/insert/route");
-    const response = await insert.POST(request({ origin: "https://inspector.example", "content-type": "application/json" },
+    const response = await insert.POST(request({ origin: "https://inspector.example", "content-type": "application/json", "x-memoia-user": "playground-user" },
       JSON.stringify({ idempotency_key: "turn-1", messages: [{ role: "user", content: "Chess", created_at: "2026-10-06T00:00:00Z" }] })));
     expect(response.status).toBe(400);
     expect(factory.client).not.toHaveBeenCalled();
   });
   it.each(["{", "null", '{"idempotency_key":"turn","messages":[null]}'])("rejects malformed import input without contacting Memoia: %s", async (body) => {
     const insert = await import("@/app/api/memobase/insert/route");
-    const response = await insert.POST(request({ origin: "https://inspector.example", "content-type": "application/json" }, body));
+    const response = await insert.POST(request({ origin: "https://inspector.example", "content-type": "application/json", "x-memoia-user": "playground-user" }, body));
     expect(response.status).toBe(400);
     expect(factory.client).not.toHaveBeenCalled();
   });

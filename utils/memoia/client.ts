@@ -5,8 +5,16 @@ import { memoiaConnection, memoiaEndpoint, memoiaTransport } from "@/lib/memoia-
 
 import { COOKIE_NAME, WORKER_COOKIE_NAME, hasManagedProject, projectCredentials } from "./project-credentials";
 
-const USER_COOKIE_NAME = "MEMOBASE_INSPECTOR_USER";
-const MANAGED_USER_COOKIE_NAME = "MEMOIA_INSPECTOR_MANAGED_USER";
+const USER_COOKIE_PREFIX = "MEMOBASE_INSPECTOR_USER_";
+type ProjectScope = { endpoint: string; projectId: string };
+
+async function userCookieName(scope: ProjectScope) {
+  const credentials = await projectCredentials();
+  if (!credentials) throw new MemoiaError("PROJECT_REQUIRED", 401, false);
+  const bytes = new TextEncoder().encode(JSON.stringify([scope.endpoint, scope.projectId, credentials.subject ?? ""]));
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return USER_COOKIE_PREFIX + Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+}
 const cookieOptions = {
   httpOnly: true,
   secure: process.env.NODE_ENV === "production",
@@ -59,7 +67,6 @@ export async function setLocale(url: string, key: string) {
   const name = connection.managed ? WORKER_COOKIE_NAME : COOKIE_NAME;
   const locale = cookieStore.get(name)?.value;
   if (locale === val) return;
-  cookieStore.delete(USER_COOKIE_NAME);
   cookieStore.set(name, val, cookieOptions);
 }
 
@@ -67,50 +74,36 @@ export async function clearLocale() {
   const cookieStore = await cookies();
   cookieStore.delete(COOKIE_NAME);
   cookieStore.delete(WORKER_COOKIE_NAME);
-  cookieStore.delete(USER_COOKIE_NAME);
-  cookieStore.delete(MANAGED_USER_COOKIE_NAME);
+
 }
 
-export async function clearMemoiaUser() {
-  (await cookies()).delete(hasManagedProject() ? MANAGED_USER_COOKIE_NAME : USER_COOKIE_NAME);
-}
-
-function playgroundUserCookie(subject?: string) {
-  return subject ? { name: MANAGED_USER_COOKIE_NAME, prefix: subject + ":" } : { name: USER_COOKIE_NAME, prefix: "" };
+export async function clearMemoiaUser(scope: ProjectScope) {
+  (await cookies()).delete(await userCookieName(scope));
 }
 
 /** 读取只使用已分配身份，禁止因刷新／未知结果而隐式创建其他用户。 */
-export async function getMemoiaUser() {
-  const cookieStore = await cookies();
-  const credentials = await projectCredentials(cookieStore);
-  if (!credentials) {
-    cookieStore.delete(USER_COOKIE_NAME);
-    throw new MemoiaError("PROJECT_REQUIRED", 401, false);
-  }
-  const { name, prefix } = playgroundUserCookie(credentials.subject);
-  const value = cookieStore.get(name)?.value;
-  if (!value?.startsWith(prefix) || value.length === prefix.length) throw new MemoiaError("USER_NOT_INITIALIZED", 409, false);
-  return value.slice(prefix.length);
+export async function getMemoiaUser(scope: ProjectScope) {
+  const uid = (await cookies()).get(await userCookieName(scope))?.value;
+  if (!uid) throw new MemoiaError("USER_NOT_INITIALIZED", 409, false);
+  return uid;
 }
 
-/** 先交付稳定身份，响应丢失后仍能按同一身份确认写入。 */
-export async function prepareMemoiaUser(proposedId: string) {
+/** 先把稳定身份交付浏览器，再允许另一请求发送供应商写入；响应丢失不会留下无身份创建。 */
+export async function prepareMemoiaUser(proposedId: string, scope: ProjectScope) {
   const cookieStore = await cookies();
-  const credentials = await projectCredentials(cookieStore);
-  if (!credentials) throw new MemoiaError("PROJECT_REQUIRED", 401, false);
-  const { name, prefix } = playgroundUserCookie(credentials.subject);
+  const name = await userCookieName(scope);
   const existing = cookieStore.get(name)?.value;
-  if (existing?.startsWith(prefix) && existing.length > prefix.length) return existing.slice(prefix.length);
-  cookieStore.set(name, prefix + proposedId, cookieOptions);
+  if (existing) return existing;
+  cookieStore.set(name, proposedId, cookieOptions);
+
   return proposedId;
 }
 
 /** 显式创建先查询稳定身份；未知结果只能读回核查，冲突也必须按同一身份确认。 */
-export async function initializeMemoiaUser(expectedId: string) {
-  const uid = await getMemoiaUser();
+export async function initializeMemoiaUser(expectedId: string, scope: ProjectScope, scopedClient: MemoiaClient) {
+  const uid = await getMemoiaUser(scope);
   if (uid !== expectedId) throw new MemoiaError("USER_CHANGED", 409, false);
-  const client = await memoiaClient();
-  if (!client) throw new MemoiaError("PROJECT_REQUIRED", 401, false);
+  const client = scopedClient;
   try {
     await client.getUser(uid);
     return uid;

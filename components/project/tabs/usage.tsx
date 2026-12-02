@@ -68,7 +68,7 @@ export default function Usage({ project }: { project: Project }) {
     setResult({ owner, status: "loading" });
     const load = async () => {
       try {
-        const res = await getProjectUsage(7, controller.signal);
+        const res = await getProjectUsage({ endpoint: project.endpoint_url, projectId: project.project_id || "" }, 7, controller.signal);
         if (controller.signal.aborted) return;
         if (res.code === 401) router.push("/login");
         if (res.code === 0 && res.data?.usages) {
@@ -84,7 +84,7 @@ export default function Usage({ project }: { project: Project }) {
     };
     void load();
     return () => controller.abort();
-  }, [owner, retry, router, t]);
+  }, [owner, project.endpoint_url, project.project_id, retry, router, t]);
 
   if (result.owner !== owner || result.status === "loading") {
     return <Skeleton className="h-[60dvh] w-full" />;
