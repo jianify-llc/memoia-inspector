@@ -56,10 +56,11 @@ export async function POST(request: Request, { params }: { params: Promise<{ uid
       });
       return createApiResponse(operation, operation.status, 0, operation.status === "processing" ? 202 : 200);
     }
-    if (typeof input !== "object" || input === null || !("operation_id" in input) || typeof input.operation_id !== "string") {
+    const operationId = body.data.operation_id;
+    if (typeof operationId !== "string") {
       return createApiError("Operation ID is required", 400);
     }
-    const operation = await client.retryOperation(uid, input.operation_id, { deadline: Date.now() + 90_000 });
+    const operation = await client.retryOperation(uid, operationId, { deadline: Date.now() + 90_000 });
     return createApiResponse(operation, operation.status, 0, operation.status === "processing" ? 202 : 200);
   } catch (error) {
     return memoiaApiError(error);
