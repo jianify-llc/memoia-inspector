@@ -52,13 +52,20 @@ try {
     workers_dev: false, preview_urls: false,
   }), { flag: "wx" });
   const data = { usages: [{ date: "2026-10-09", total_input_token: 10, total_output_token: 5, total_insert: 0, total_success_insert: 0, usage_complete: false }] };
-  let fixtureRequests = 0;
-  let fixtureValid = true;
+  const projectId = "fixture-project";
+  const scope = { "x-memoia-endpoint": "worker", "x-memoia-project": projectId };
+  const identityPath = "/api/project/identity";
+  const usagePath = "/api/project/usage?last_days=1";
+  const fixtureCalls: string[] = [];
   fixture = createServer((req, res) => {
-    fixtureRequests++;
-    if (req.method !== "GET" || req.url !== "/api/project/usage?last_days=1" || req.headers.authorization !== "Bearer fixture-only") fixtureValid = false;
+    if (req.method !== "GET" || req.headers.authorization !== "Bearer fixture-only" || (req.url !== identityPath && req.url !== usagePath)) {
+      fixtureCalls.push("unexpected request");
+      res.writeHead(400).end();
+      return;
+    }
+    fixtureCalls.push(req.url);
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify(data));
+    res.end(JSON.stringify(req.url === identityPath ? { project_id: projectId } : data));
   });
   const fixturePort = await listen(fixture);
   const reservation = createServer();
@@ -119,28 +126,27 @@ try {
   assert.match(settingsHtml, /id="memoia-connection"[^>]*>Memoia Worker<\/p>/, "bound Worker is shown as a fixed connection");
   assert.doesNotMatch(settingsHtml, /<(?:select|input) [^>]*(?:id|name)="url"/, "fixed connection is not editable");
   assert.equal((await request(`${origin}/`)).status, 200, "root page");
-  assert.equal((await request(`${origin}/api/memobase/usage`)).status, 401, "unauthenticated usage");
+  assert.equal((await request(`${origin}/api/memobase/usage`, { headers: scope })).status, 401, "unauthenticated usage");
   assert.equal((await request(`${origin}/api/chat`, { method: "POST", headers: { origin: "https://other.invalid" } })).status, 403, "cross-origin mutation");
   assert.equal((await request(`${origin}/api/chat`, { method: "POST", headers: { origin, "sec-fetch-site": "same-origin", "content-type": "application/json" }, body: "{}" })).status, 503, "unconfigured model");
   const chat = await request(`${origin}/api/chat`);
   assert.equal((await chat.json() as { enabled?: boolean }).enabled, false);
   assert.match(chat.headers.get("cache-control") ?? "", /no-store/i);
   const oldCookie = `MEMOBASE_INSPECTOR_LOCALE=${encodeURIComponent(`${fixtureOrigin}|fixture-only`)}`;
-  assert.equal((await request(`${origin}/api/memobase/usage`, { headers: { cookie: oldCookie } })).status, 401, "old Worker settings");
+  assert.equal((await request(`${origin}/api/memobase/usage`, { headers: { ...scope, cookie: oldCookie } })).status, 401, "old Worker settings");
   const cookie = `MEMOIA_INSPECTOR_CONNECTION=${encodeURIComponent("worker|fixture-only")}`;
-  const usage = await request(`${origin}/api/memobase/usage?last_days=1`, { headers: { cookie } });
+  const usage = await request(`${origin}/api/memobase/usage?last_days=1`, { headers: { ...scope, cookie } });
   assert.equal(usage.status, 200, "fixture usage status");
   assert.deepEqual((await usage.json() as { data: unknown }).data, data);
-  assert.equal(fixtureRequests, 1, "one fixture read");
-  assert.equal(fixtureValid, true, "fixture path and Bearer credential");
-  const prepare = await request(`${origin}/api/memobase/user`, { method: "POST", headers: { origin, cookie, "sec-fetch-site": "same-origin", "content-type": "application/json" }, body: JSON.stringify({ action: "prepare", id: "11111111-1111-4111-8111-111111111111" }) });
+  assert.deepEqual(fixtureCalls, [identityPath, usagePath], "usage reads the selected project");
+  const prepare = await request(`${origin}/api/memobase/user`, { method: "POST", headers: { ...scope, origin, cookie, "sec-fetch-site": "same-origin", "content-type": "application/json" }, body: JSON.stringify({ action: "prepare", id: "11111111-1111-4111-8111-111111111111" }) });
   assert.equal(prepare.status, 200, "prepare identity");
   const setCookie = prepare.headers.get("set-cookie") ?? "";
-  assert.match(setCookie, /MEMOBASE_INSPECTOR_USER=/i);
+  assert.match(setCookie, /^MEMOBASE_INSPECTOR_USER_[a-f0-9]{64}=/);
   assert.match(setCookie, /httponly/i);
   assert.match(setCookie, /samesite=lax/i);
   assert.match(setCookie, /secure/i);
-  assert.equal(fixtureRequests, 1, "prepare does not write Memoia");
+  assert.deepEqual(fixtureCalls, [identityPath, usagePath, identityPath], "prepare checks project identity without writing to Memoia");
   if (cancelled) throw new Error("Local Worker verification cancelled");
   console.log("Local Worker smoke passed, including the Memoia SDK fixture.");
 } finally {
