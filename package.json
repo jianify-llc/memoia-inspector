@@ -98,7 +98,8 @@
       "@node-minify/core>glob": "14.0.2",
       "@typescript-eslint/typescript-estree>minimatch": "11.0.4",
       "miniflare>undici": "7.30.1",
-      "nanoid@5": "5.1.16"
+      "nanoid@5": "5.1.16",
+      "ws@8": "8.23.1"
     },
     "onlyBuiltDependencies": [
       "esbuild",
