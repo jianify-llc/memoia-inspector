@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
+import type { ProjectScope } from "@/api/models/memobase";
+import service from "@/api/http";
 import { StrictMode } from "react";
 import { act, render, fireEvent, screen, waitFor, cleanup } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const state = vi.hoisted(() => ({ options: {} as Record<string, unknown>,
-  initialize: vi.fn(async (id: string): Promise<{ code: number; data: { id: string } | null; message?: string }> => ({ code: 0, data: { id } })),
+  initialize: vi.fn<(id: string, scope: ProjectScope, replaceUserId?: string) => Promise<{ code: number; data: { id: string } | null; message?: string }>>(async id => ({ code: 0, data: { id } })),
   readPart: vi.fn(async (_scope: unknown, part: string) => ({ code: 0, data: part === "maintenance" ? {} : [] })),
   memory: {} as Record<string, unknown>,
   running: false, insert: vi.fn<(...args: unknown[]) => Promise<{ code: number; data: { operation_id: string; status: string } }>>(async () => ({ code: 0, data: { operation_id: "append", status: "staged" } })),
@@ -29,7 +31,7 @@ vi.mock("@/api/models/memobase", () => ({ getProfile: async () => ({ code: 0, da
   getEvent: async () => ({ code: 0, data: [] }), getPlaygroundMaintenance: async () => ({ code: 0, data: { pending_blob_count: 0, flushes: [] } }),
   getPlaygroundMemoryPart: (...args: [unknown, string]) => state.readPart(...args),
   manageProjectUserMemory: vi.fn(),
-  initializePlaygroundUser: (id: string) => state.initialize(id), deleteUser: async () => ({ code: 0 }),
+  initializePlaygroundUser: (...args: Parameters<typeof state.initialize>) => state.initialize(...args),
   insertMessages: (...args: unknown[]) => state.insert(...args), sealPlaygroundAppend: (...args: unknown[]) => state.seal(...args),
   getPlaygroundAppendStatus: vi.fn(), getPlaygroundImportStatus: (...args: unknown[]) => state.status(...args),
 }));
@@ -47,7 +49,7 @@ beforeEach(() => {
   state.running = false;
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({ enabled: true })));
 });
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 it("retains references under StrictMode and clears them on user replacement, fencing old callbacks", async () => {
   const view = render(<StrictMode><Playground project={project} /></StrictMode>);
@@ -69,6 +71,66 @@ it("retains references under StrictMode and clears them on user replacement, fen
   await latest.onFinish({ id: "reply", role: "assistant", content: [{ type: "text", text: "after unmount" }], createdAt: new Date() });
   expect(state.insert).not.toHaveBeenCalled();
   expect(state.cancel).toHaveBeenCalled();
+});
+
+it("two tabs resetting the same user delete once and display the same replacement", async () => {
+  const { initializePlaygroundUser } = await vi.importActual<typeof import("@/api/models/memobase")>("@/api/models/memobase");
+  state.initialize.mockImplementation(initializePlaygroundUser);
+  // jsdom has no Web Locks. Queue callbacks by name just as two same-origin tabs do.
+  const queues = new Map<string, Promise<unknown>>();
+  const request = vi.fn((name: string, callback: () => Promise<unknown>) => {
+    const next = (queues.get(name) ?? Promise.resolve()).then(callback);
+    queues.set(name, next.catch(() => {}));
+    return next;
+  });
+  vi.stubGlobal("navigator", Object.create(navigator, { locks: { value: { request } } }));
+  const original = crypto.randomUUID();
+  let cookie: string | undefined = original;
+  vi.spyOn(service, "post").mockImplementation(async (_url, body) => {
+    if (body?.action === "prepare") cookie ??= body.id;
+    else expect(body?.id).toBe(cookie);
+    return { code: 0, data: { id: cookie } };
+  });
+  let allowDelete!: () => void;
+  const deletion = new Promise<void>(resolve => { allowDelete = resolve; });
+  const remove = vi.spyOn(service, "delete").mockImplementation(async (_url, _body, headers) => {
+    expect(new Headers(headers).get("x-memoia-user")).toBe(original);
+    await deletion;
+    cookie = undefined;
+    return { code: 0 };
+  });
+  state.readPart.mockImplementation(async (scope, part) => ({
+    code: 0, data: part === "profiles" ? [{ id: (scope as { userId: string }).userId }] : [],
+  }));
+  render(<><Playground project={project} /><Playground project={project} /></>);
+  await waitFor(() => expect(screen.getAllByText(original)).toHaveLength(2));
+  const [first, second] = screen.getAllByRole("button", { name: "New test user" });
+  fireEvent.click(first);
+  await waitFor(() => expect(remove).toHaveBeenCalledTimes(1));
+  fireEvent.click(second);
+  expect(request).toHaveBeenCalledTimes(4);
+  expect(screen.queryByRole("button", { name: "New test user" })).toBeNull();
+  await act(async () => { allowDelete(); await Promise.all(queues.values()); });
+  expect(cookie).toBeTruthy();
+  expect(cookie).not.toBe(original);
+  await waitFor(() => expect(screen.getAllByText(cookie!)).toHaveLength(2));
+  expect(remove).toHaveBeenCalledTimes(1);
+});
+
+it("keeps chat unavailable after an uncertain reset and retries the same replacement", async () => {
+  render(<Playground project={project} />);
+  const reset = await screen.findByRole("button", { name: "New test user" });
+  const original = state.initialize.mock.calls[0][0];
+  state.initialize.mockResolvedValueOnce({ code: 502, data: null, message: "OUTCOME_UNKNOWN" });
+  fireEvent.click(reset);
+  const retry = await screen.findByRole("button", { name: "retry" });
+  expect(screen.queryByRole("button", { name: "New test user" })).toBeNull();
+  const replacement = state.initialize.mock.calls[1];
+  expect(replacement[0]).not.toBe(original);
+  expect(replacement[2]).toBe(original);
+  fireEvent.click(retry);
+  await screen.findByRole("button", { name: "New test user" });
+  expect(state.initialize.mock.calls[2]).toEqual(replacement);
 });
 
 it("can leave a disabled empty Playground without sending an SDK thread action", async () => {
