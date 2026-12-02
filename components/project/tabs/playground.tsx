@@ -21,7 +21,6 @@ import {
   getPlaygroundAppendStatus,
   insertMessages,
   sealPlaygroundAppend,
-  deleteUser,
   initializePlaygroundUser,
 } from "@/api/models/memobase";
 
@@ -247,6 +246,33 @@ export default function Playground({ project }: { project: Project }) {
     if (playgroundAvailable) void initialize();
   }, [initialize, playgroundAvailable]);
 
+  async function replaceUser() {
+    const previousUser = userId.current;
+    if (!previousUser) return;
+    if (runtime.thread.getState().isRunning) runtime.thread.cancelRun();
+    setReady(false);
+    setInitializing(true);
+    setInitializationFailed(false);
+    try {
+      const result = await initializePlaygroundUser(initializationIdentity.current.id, projectScope, previousUser);
+      if (result.code !== 0 || !result.data) throw new Error(result.message);
+      if (!mounted.current) return;
+      userId.current = result.data.id;
+      setProfiles([]);
+      setEvents([]);
+      setMaintenance(null);
+      references.current = new Map();
+      chain.current = { sessionId: crypto.randomUUID(), requestId: "", receipt: null, writes: Promise.resolve(),
+        project: project.endpoint_url, credential: project.endpoint_token };
+      runtime.thread.import({ messages: [] });
+      setReady(true);
+      await refreshMemories();
+    } catch (error) {
+      setInitializationFailed(true);
+      toast.error(error instanceof Error ? error.message : t("getRecordsFailed"));
+    } finally { setInitializing(false); }
+  }
+
   if (playgroundAvailable !== true) {
     return (
       <Card>
@@ -258,7 +284,7 @@ export default function Playground({ project }: { project: Project }) {
   }
 
   if (!ready) {
-    return <Card><CardContent role="status">{initializationFailed ? <Button disabled={initializing} onClick={() => void initialize()}>{tProject("retry")}</Button> : t("checking")}</CardContent></Card>;
+    return <Card><CardContent role="status">{initializationFailed ? <Button disabled={initializing} onClick={userId.current ? replaceUser : () => void initialize()}>{tProject("retry")}</Button> : t("checking")}</CardContent></Card>;
   }
 
   return (
@@ -275,25 +301,9 @@ export default function Playground({ project }: { project: Project }) {
               onRefresh={async () => {
                 await refreshMemories();
               }}
-              onNewUser={async () => {
-                if (runtime.thread.getState().isRunning) runtime.thread.cancelRun();
-                if (!userId.current) return;
-                const result = await deleteUser({ ...projectScope, userId: userId.current });
-                if (result.code !== 0) {
-                  toast.error(result.message || t("getRecordsFailed"));
-                  return;
-                }
-                userId.current = null;
-                setReady(false);
-                setProfiles([]);
-                setEvents([]);
-                setMaintenance(null);
-                references.current = new Map();
-                chain.current = { sessionId: crypto.randomUUID(), requestId: "", receipt: null, writes: Promise.resolve(),
-                  project: project.endpoint_url, credential: project.endpoint_token };
-                runtime.thread.import({ messages: [] });
-                initializationIdentity.current = { projectId: project.endpoint_url, id: crypto.randomUUID() };
-                await initialize();
+              onNewUser={() => {
+                initializationIdentity.current.id = crypto.randomUUID();
+                return replaceUser();
               }}
               manage={async (data) => {
                 if (!userId.current) throw new Error("Playground user is not initialized");

@@ -49,16 +49,23 @@ export const sealPlaygroundAppend = (receipt: PlaygroundReceipt, operationId: st
     idempotency_key: receipt.idempotencyKey, append_operation_id: operationId,
   }, scopeHeaders(receipt));
 
-/** 顺序回执保证供应商写入之前浏览器已有稳定用户 Cookie。 */
-export const initializePlaygroundUser = async (id: string, scope: ProjectScope): Promise<Res<{ id: string }>> => {
-  const prepared = await service.post<Res<{ id: string }>>("/api/memobase/user", { action: "prepare", id }, scopeHeaders(scope));
-  if (prepared.code !== 0) return prepared;
-  if (!prepared.data) return { code: 502, data: null, message: "INVALID_RESPONSE" };
-  return service.post("/api/memobase/user", { action: "initialize", id: prepared.data.id }, scopeHeaders(scope));
+/** 同项目的标签页共享身份 Cookie。初始化和重置都持锁到新身份确认。 */
+export const initializePlaygroundUser = async (id: string, scope: ProjectScope, replaceUserId?: string): Promise<Res<{ id: string }>> => {
+  const headers = scopeHeaders(scope);
+  const prepare = () => service.post<Res<{ id: string }>>("/api/memobase/user", { action: "prepare", id }, headers);
+  return navigator.locks.request(`inspector-playground:${JSON.stringify([scope.endpoint, scope.projectId])}`, async () => {
+    let prepared = await prepare();
+    // 排队期间另一页可能已经完成重置，此时直接采用 Cookie 中的新身份。
+    if (replaceUserId && prepared.code === 0 && prepared.data?.id === replaceUserId) {
+      const removed = await service.delete<Res<null>>("/api/memobase/user", undefined, { ...headers, "x-memoia-user": replaceUserId });
+      if (removed.code !== 0) return { ...removed, data: null };
+      prepared = await prepare();
+    }
+    if (prepared.code !== 0) return prepared;
+    if (!prepared.data) return { code: 502, data: null, message: "INVALID_RESPONSE" };
+    return service.post<Res<{ id: string }>>("/api/memobase/user", { action: "initialize", id: prepared.data.id }, headers);
+  });
 };
-
-export const deleteUser = (scope: UserMemoryScope): Promise<Res<null>> =>
-  service.delete(`/api/memobase/user`, undefined, { ...scopeHeaders(scope), "x-memoia-user": scope.userId });
 
 export const deleteUserByUid = (scope: UserMemoryScope): Promise<Res<null>> =>
   service.delete(`/api/memobase/user/${encodeURIComponent(scope.userId)}`, undefined, scopeHeaders(scope));
