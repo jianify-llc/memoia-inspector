@@ -1,8 +1,8 @@
 import { MemoiaError } from "@jianify/memoia";
 import { getPlaygroundSigningKey } from "@/utils/memoia/project-credentials";
 import { playgroundClient } from "@/lib/openai";
-import { playgroundHistory, playgroundTools, playgroundInput,
-  playgroundStream, playgroundCacheKey, supportsPromptCache } from "@/lib/playground-responses";
+import { playgroundHistory, playgroundTools, playgroundInput, applyTrailingCacheBreakpoint,
+  playgroundStream, supportsPromptCache } from "@/lib/playground-responses";
 
 import { memoiaClient, getMemoiaUser } from "@/utils/memoia/client";
 import { verifyReferences, signReference } from "@/lib/playground-reference";
@@ -81,12 +81,12 @@ export async function POST(req: Request) {
     try { receipt = readChain(chain_receipt, signingKey, scope); }
     catch { return new Response("Invalid chain receipt", { status: 400 }); }
     const full = chainInput(playgroundInput(history, references, cache));
-    const contextHash = messageFingerprint([model, modelTools, full[0]]);
+    const contextHash = messageFingerprint([model, modelTools, full[0], full[1]]);
     const continuation = prepareChain(full, receipt, contextHash);
+    const input = cache ? applyTrailingCacheBreakpoint(continuation.input) : continuation.input;
     return playgroundStream((signal) => playgroundClient().responses.create({ model, stream: true, store: true,
-      ...continuation, tools: modelTools,
-      ...(cache ? { prompt_cache_options: { mode: "implicit", ttl: "30m" },
-        prompt_cache_key: playgroundCacheKey(projectId, uid, session_id) } : {}) }, { signal: AbortSignal.any([req.signal, signal]) }),
+      ...continuation, input, tools: modelTools,
+      ...(cache ? { prompt_cache_options: { mode: "implicit", ttl: "30m" } } : {}) }, { signal: AbortSignal.any([req.signal, signal]) }),
       { "x-last-user-message": encodeURIComponent(history.lastText),
       "x-last-user-recorded-at": reference.recordedAt, "x-playground-request": request_id }, { message_id: last.id, memoia_reference: referenceToken },
       (response) => ({ session_id, request_id, chain_receipt: signChain(scope, response.id, contextHash, full, response.output, signingKey) }));
