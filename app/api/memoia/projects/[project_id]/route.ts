@@ -1,3 +1,4 @@
+import { withProviderInvocation } from "@/lib/provider-observation";
 import { createApiError, createApiResponse } from "@/lib/api-response";
 import { requestProjectScope } from "@/lib/project-scope";
 import { memoiaApiError } from "@/lib/memoia-api-response";
@@ -5,7 +6,11 @@ import { memoiaClient } from "@/utils/memoia/client";
 import { rejectCrossOriginMutation } from "@/lib/mutation-origin";
 import { readJsonObject } from "@/lib/json-body";
 
-export async function PATCH(request: Request, { params }: { params: Promise<{ project_id: string }> }) {
+export async function PATCH(...args: Parameters<typeof patch>) {
+  return withProviderInvocation(() => patch(...args));
+}
+
+async function patch(request: Request, { params }: { params: Promise<{ project_id: string }> }) {
   const originError = rejectCrossOriginMutation(request);
   if (originError) return originError;
   try {

@@ -1,3 +1,4 @@
+import { withProviderInvocation } from "@/lib/provider-observation";
 import { z } from "zod";
 import { createApiError, createApiResponse } from "@/lib/api-response";
 import { readJsonObject } from "@/lib/json-body";
@@ -12,7 +13,11 @@ const createUserSchema = z.object({
   data: z.record(z.string(), z.unknown()).nullable().optional(),
 }).strict();
 
-export async function POST(request: Request) {
+export async function POST(...args: Parameters<typeof post>) {
+  return withProviderInvocation(() => post(...args));
+}
+
+async function post(request: Request) {
   const disabled = rejectDisabledSampleImport();
   if (disabled) return disabled;
   const originError = rejectCrossOriginMutation(request);

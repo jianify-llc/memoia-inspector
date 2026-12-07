@@ -1,9 +1,14 @@
+import { withProviderInvocation } from "@/lib/provider-observation";
 import { createApiError, createApiResponse } from "@/lib/api-response";
 import { memoiaApiError } from "@/lib/memoia-api-response";
 import { memoiaClient } from "@/utils/memoia/client";
 import { requestProjectScope } from "@/lib/project-scope";
 
-export async function GET(request: Request, { params }: { params: Promise<{ uid: string; source_id: string }> }) {
+export async function GET(...args: Parameters<typeof get>) {
+  return withProviderInvocation(() => get(...args));
+}
+
+async function get(request: Request, { params }: { params: Promise<{ uid: string; source_id: string }> }) {
   try {
     const query = new URL(request.url).searchParams;
     const fields = new Set(["limit", "message_offset", "blob_offset", "evidence_offset"]);

@@ -5,6 +5,8 @@ import { createAssistantStreamResponse, type AssistantStreamChunk } from "assist
 import type { ResponseInput, ResponseInputItem, ResponseInputText, ResponseInputMessageContentList, ResponseStreamEvent, FunctionTool, Response as ModelResponse } from "openai/resources/responses/responses";
 import type { Stream } from "openai/core/streaming";
 import { messageFingerprint, type TurnReference } from "./playground-reference";
+import { finishPlaygroundStream, observePlaygroundEvent } from "./openai";
+import { diagnose, holdProviderInvocation } from "./provider-observation";
 
 export const PLAYGROUND_INSTRUCTIONS = "You're Memoia Assistant, a helpful assistant that demonstrates Memoia Memory. " +
   "Use recalled memories as context, preserving uncertainty and who each fact describes; actual user/assistant messages keep their original roles.";
@@ -160,13 +162,17 @@ export function playgroundStream(startStream: (signal: AbortSignal) => Promise<S
   const cancellation = new AbortController();
   let stream: Stream<ResponseStreamEvent> | undefined;
   const response = createAssistantStreamResponse(async (writer) => {
-    // A provider failure must not strand a user turn without its original reference.
-    writer.enqueue({ type: "annotations", path: [], annotations: [reference] });
-    writer.enqueue({ type: "step-start", path: [], messageId: randomUUID() });
+    const releaseInvocation = holdProviderInvocation();
     let completed = false, hasTools = false;
+    let streamError: unknown;
     try {
+      // A provider failure must not strand a user turn without its original reference.
+      writer.enqueue({ type: "annotations", path: [], annotations: [reference] });
+      writer.enqueue({ type: "step-start", path: [], messageId: randomUUID() });
       stream = await startStream(cancellation.signal);
       for await (const event of stream) {
+        observePlaygroundEvent(stream, event);
+        if (typeof event?.type !== "string") continue;
         if (event.type === "response.output_text.delta") writer.appendText(event.delta);
         if (event.type === "response.output_item.done" && event.item.type === "function_call") {
           hasTools = true;
@@ -181,11 +187,6 @@ export function playgroundStream(startStream: (signal: AbortSignal) => Promise<S
           completed = true;
           if (onCompleted) writer.enqueue({ type: "annotations", path: [], annotations: [onCompleted(event.response)] });
           const usage = event.response.usage;
-          const details = usage?.input_tokens_details;
-          const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
-          console.info("Playground LLM usage", { input: count(usage?.input_tokens),
-            output: count(usage?.output_tokens), cache_read: count(details?.cached_tokens),
-            cache_write: count(details?.cache_write_tokens) });
           const finish = { finishReason: hasTools ? "tool-calls" as const : "stop" as const,
             ...(usage ? { usage: { promptTokens: usage.input_tokens, completionTokens: usage.output_tokens } } : {}) };
           // The encoder forwards legacy V4 usage unchanged; its newer TS type uses different names.
@@ -195,9 +196,14 @@ export function playgroundStream(startStream: (signal: AbortSignal) => Promise<S
         }
       }
       if (!completed) throw new Error("Incomplete response");
-    } catch {
+    } catch (error) {
+      streamError = error;
       writer.enqueue({ type: "error", path: [], error: "Internal Server Error" });
-    } finally { stream?.controller.abort(); }
+    } finally {
+      diagnose(() => { if (stream) finishPlaygroundStream(stream, cancellation.signal.aborted, streamError); });
+      try { stream?.controller.abort(); }
+      finally { releaseInvocation?.(); }
+    }
   });
   const reader = response.body?.getReader();
   if (!reader) { cancellation.abort(); throw new Error("Missing response stream"); }

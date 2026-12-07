@@ -1,3 +1,4 @@
+import { withProviderInvocation } from "@/lib/provider-observation";
 import { createApiError, createApiResponse } from "@/lib/api-response";
 import { requestProjectScope } from "@/lib/project-scope";
 import { memoiaApiError } from "@/lib/memoia-api-response";
@@ -5,7 +6,11 @@ import { memoiaClient } from "@/utils/memoia/client";
 import { rejectCrossOriginMutation } from "@/lib/mutation-origin";
 import { readJsonObject } from "@/lib/json-body";
 
-export async function GET(request: Request) {
+export async function GET(...args: Parameters<typeof get>) {
+  return withProviderInvocation(() => get(...args));
+}
+
+async function get(request: Request) {
   try {
     const client = await memoiaClient(requestProjectScope(request));
     if (!client) return createApiError("Project credentials are required", 401);
@@ -14,7 +19,11 @@ export async function GET(request: Request) {
   } catch (error) { return memoiaApiError(error); }
 }
 
-export async function POST(request: Request) {
+export async function POST(...args: Parameters<typeof post>) {
+  return withProviderInvocation(() => post(...args));
+}
+
+async function post(request: Request) {
   const originError = rejectCrossOriginMutation(request);
   if (originError) return originError;
   try {

@@ -1,3 +1,4 @@
+import { withProviderInvocation } from "@/lib/provider-observation";
 import { createApiError, createApiResponse } from "@/lib/api-response";
 import { memoiaApiError } from "@/lib/memoia-api-response";
 import { rejectCrossOriginMutation } from "@/lib/mutation-origin";
@@ -5,7 +6,11 @@ import { readJsonObject } from "@/lib/json-body";
 import { memoiaClient } from "@/utils/memoia/client";
 import { requestProjectScope } from "@/lib/project-scope";
 
-export async function PUT(request: Request, { params }: { params: Promise<{ uid: string; fact_id: string }> }) {
+export async function PUT(...args: Parameters<typeof put>) {
+  return withProviderInvocation(() => put(...args));
+}
+
+async function put(request: Request, { params }: { params: Promise<{ uid: string; fact_id: string }> }) {
   const originError = rejectCrossOriginMutation(request);
   if (originError) return originError;
   try {

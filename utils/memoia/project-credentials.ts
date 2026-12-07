@@ -1,7 +1,8 @@
 import { MemoiaError } from "@jianify/memoia";
-import { createRemoteJWKSet, jwtVerify } from "jose";
+import { createRemoteJWKSet, customFetch, errors, jwtVerify } from "jose";
 import { cookies, headers } from "next/headers";
 import { memoiaConnection, memoiaEndpoint } from "@/lib/memoia-transport";
+import { accessVerification, diagnose, list, measureResponse, providerCall, record, safeString } from "@/lib/provider-observation";
 
 export const COOKIE_NAME = "MEMOBASE_INSPECTOR_LOCALE";
 export const WORKER_COOKIE_NAME = "MEMOIA_INSPECTOR_CONNECTION";
@@ -12,6 +13,50 @@ export function hasManagedProject() {
 }
 
 let verifier: { issuer: string; keys: ReturnType<typeof createRemoteJWKSet> } | undefined;
+const JWKS_ROUTE = "/cdn-cgi/access/certs";
+const JWKS_TIMEOUT_MS = 5000;
+
+export function accessRemoteKeys(issuer: string) {
+  return createRemoteJWKSet(new URL(JWKS_ROUTE, issuer), { timeoutDuration: JWKS_TIMEOUT_MS,
+    [customFetch]: async (input, init) => {
+      const call = providerCall("inspector.cloudflare_access.jwks", { provider: "cloudflare_access", operation: "jwks.fetch",
+        transport: "http", http_method: "GET", route_template: JWKS_ROUTE, timeout_ms: JWKS_TIMEOUT_MS,
+        timeout_kind: "jose_deadline", attempt: 1, issuer_kind: "cloudflare_access_team", request_body_bytes: 0,
+        jwk_count: null, algorithms: null, response_observed_bytes: null, error: { code: null, message: null } });
+      return call.run(async () => {
+        let response: Response;
+        try { response = await fetch(input, init); }
+        catch (error) {
+          const timeout = init.signal?.aborted || (error instanceof Error && error.name === "TimeoutError");
+          call.assign(() => ({ error: { code: timeout ? "ERR_JWKS_TIMEOUT" : "JWKS_TRANSPORT_ERROR", message: null } }));
+          call.finish(timeout ? "timeout" : "connection_error", true);
+          throw error;
+        }
+        call.headers(response);
+        if (response.status !== 200) {
+          call.assign(() => ({ response_body_bytes: response.body === null ? 0 : null,
+            error: { code: "JWKS_HTTP_ERROR", message: `Upstream HTTP ${response.status}` } }));
+          call.finish("http_error", true);
+          return response;
+        }
+        const measured = diagnose(() => measureResponse(response, undefined, raw => {
+          const keys = list(record(raw)?.keys);
+          const validShape = keys?.every(key => Boolean(record(key)));
+          call.assign(() => ({ ...measured?.fields(), jwk_count: keys?.length ?? null,
+            algorithms: keys ? [...new Set(keys.slice(0, 512).map(key => safeString(record(key)?.alg)).filter(Boolean))] : null,
+            error: { code: validShape ? null : "ERR_JWKS_INVALID", message: null } }));
+          call.finish(validShape ? "completed" : "invalid_response", !validShape);
+        }, () => {
+          const timeout = init.signal?.aborted === true;
+          call.assign(() => ({ ...measured?.fields(), error: { code: timeout ? "ERR_JWKS_TIMEOUT" : "JWKS_INVALID_JSON", message: null } }));
+          call.finish(timeout ? "timeout" : "invalid_response", true);
+        }));
+        if (!measured || response.body === null) call.finish(response.body === null ? "invalid_response" : "unknown", true);
+        return measured?.response ?? response;
+      });
+    },
+  });
+}
 
 export async function projectCredentials(cookieStore?: Awaited<ReturnType<typeof cookies>>, connection = memoiaConnection()): Promise<{ endpoint: string; key: string; subject?: string } | null> {
   if (hasManagedProject()) {
@@ -23,17 +68,22 @@ export async function projectCredentials(cookieStore?: Awaited<ReturnType<typeof
       throw new MemoiaError("MANAGED_PROJECT_UNAVAILABLE", 503, false);
     }
     const assertion = (await headers()).get("cf-access-jwt-assertion");
-    if (!assertion) throw new MemoiaError("ACCESS_REQUIRED", 401, false);
+    if (!assertion) {
+      accessVerification("rejected", "ASSERTION_REQUIRED");
+      throw new MemoiaError("ACCESS_REQUIRED", 401, false);
+    }
     if (verifier?.issuer !== issuer) {
-      verifier = { issuer, keys: createRemoteJWKSet(new URL("/cdn-cgi/access/certs", issuer), { timeoutDuration: 5000 }) };
+      verifier = { issuer, keys: accessRemoteKeys(issuer) };
     }
     try {
       const { payload } = await jwtVerify(assertion, verifier.keys, {
         issuer, audience, algorithms: ["RS256"], requiredClaims: ["exp", "sub"],
       });
       if (!payload.sub || typeof payload.email !== "string" || payload.email.toLowerCase() !== operatorEmail || payload.type !== "app") throw new Error("Expected the configured Access operator");
+      accessVerification("verified", null);
       return { endpoint: "worker", key, subject: payload.sub };
-    } catch {
+    } catch (error) {
+      accessVerification("rejected", error instanceof errors.JOSEError ? safeString(error.code, 128) : "ACCESS_OPERATOR_REQUIRED");
       throw new MemoiaError("ACCESS_REQUIRED", 401, false);
     }
   }

@@ -1,6 +1,7 @@
 import { MemoiaError } from "@jianify/memoia";
 import { getPlaygroundSigningKey } from "@/utils/memoia/project-credentials";
-import { playgroundClient } from "@/lib/openai";
+import { observePlaygroundRequest, playgroundClient } from "@/lib/openai";
+import { withProviderInvocation } from "@/lib/provider-observation";
 import { playgroundHistory, playgroundTools, playgroundInput, applyTrailingCacheBreakpoint,
   playgroundStream, supportsPromptCache } from "@/lib/playground-responses";
 
@@ -27,6 +28,10 @@ export async function GET() {
 }
 
 export async function POST(req: Request) {
+  return withProviderInvocation(() => post(req));
+}
+
+async function post(req: Request) {
   const originError = rejectCrossOriginMutation(req);
   if (originError) return originError;
   if (!isPlaygroundConfigured()) {
@@ -84,9 +89,9 @@ export async function POST(req: Request) {
     const contextHash = messageFingerprint([model, modelTools, full[0], full[1]]);
     const continuation = prepareChain(full, receipt, contextHash);
     const input = cache ? applyTrailingCacheBreakpoint(continuation.input) : continuation.input;
-    return playgroundStream((signal) => playgroundClient().responses.create({ model, stream: true, store: true,
+    return playgroundStream((signal) => observePlaygroundRequest(() => playgroundClient().responses.create({ model, stream: true, store: true,
       ...continuation, input, tools: modelTools,
-      ...(cache ? { prompt_cache_options: { mode: "implicit", ttl: "30m" } } : {}) }, { signal: AbortSignal.any([req.signal, signal]) }),
+      ...(cache ? { prompt_cache_options: { mode: "implicit", ttl: "30m" } } : {}) }, { signal: AbortSignal.any([req.signal, signal]) })),
       { "x-last-user-message": encodeURIComponent(history.lastText),
       "x-last-user-recorded-at": reference.recordedAt, "x-playground-request": request_id }, { message_id: last.id, memoia_reference: referenceToken },
       (response) => ({ session_id, request_id, chain_receipt: signChain(scope, response.id, contextHash, full, response.output, signingKey) }));

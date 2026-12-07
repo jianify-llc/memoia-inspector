@@ -1,3 +1,4 @@
+import { withProviderInvocation } from "@/lib/provider-observation";
 import { memoiaApiError } from "@/lib/memoia-api-response";
 import { createApiResponse, createApiError } from "@/lib/api-response";
 
@@ -9,7 +10,11 @@ import { rejectCrossOriginMutation } from "@/lib/mutation-origin";
  * 删除 user
  * @param uid 用户ID
  */
-export async function DELETE(req: Request, { params }: { params: Promise<{ uid: string }> }) {
+export async function DELETE(...args: Parameters<typeof remove>) {
+  return withProviderInvocation(() => remove(...args));
+}
+
+async function remove(req: Request, { params }: { params: Promise<{ uid: string }> }) {
   const originError = rejectCrossOriginMutation(req);
   if (originError) return originError;
   const { uid } = await params;

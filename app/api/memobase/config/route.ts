@@ -1,3 +1,4 @@
+import { withProviderInvocation } from "@/lib/provider-observation";
 import { requestProjectScope } from "@/lib/project-scope";
 import { memoiaApiError } from "@/lib/memoia-api-response";
 import { createApiResponse, createApiError } from "@/lib/api-response";
@@ -10,7 +11,11 @@ import { readJsonObject } from "@/lib/json-body";
  * 获取项目配置
  * @returns 项目配置
  */
-export async function GET(req: Request) {
+export async function GET(...args: Parameters<typeof get>) {
+  return withProviderInvocation(() => get(...args));
+}
+
+async function get(req: Request) {
   try {
     const client = await memoiaClient(requestProjectScope(req));
     if (!client) return createApiError("Unauthorized", 401);
@@ -25,7 +30,11 @@ export async function GET(req: Request) {
 /**
  * 更新项目配置
  */
-export async function PUT(req: Request) {
+export async function PUT(...args: Parameters<typeof put>) {
+  return withProviderInvocation(() => put(...args));
+}
+
+async function put(req: Request) {
   const originError = rejectCrossOriginMutation(req);
   if (originError) return originError;
   const body = await readJsonObject(req);
