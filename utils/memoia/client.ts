@@ -1,7 +1,8 @@
 import { MemoiaClient, MemoiaError } from "@jianify/memoia";
 
 import { cookies } from "next/headers";
-import { memoiaConnection, memoiaEndpoint, memoiaTransport } from "@/lib/memoia-transport";
+import { memoiaConnection, memoiaEndpoint, memoiaSdkTransport } from "@/lib/memoia-transport";
+import { MEMOIA_MAX_ATTEMPTS, observeMemoiaClient, observeMemoiaTransport } from "@/lib/memoia-observation";
 import { isSampleImportEnabled } from "@/lib/sample-import";
 
 import { COOKIE_NAME, WORKER_COOKIE_NAME, hasManagedProject, projectCredentials } from "./project-credentials";
@@ -24,12 +25,14 @@ const cookieOptions = {
 };
 
 function clientForCredentials({ endpoint, key: apiKey }: { endpoint: string; key: string }, connection: ReturnType<typeof memoiaConnection>) {
-  const options = { apiKey, maxAttempts: 2, readTimeoutMs: 10_000 };
+  const options = { apiKey, maxAttempts: MEMOIA_MAX_ATTEMPTS, readTimeoutMs: 10_000 };
   if (endpoint === "worker") {
-    if (!connection.binding) return null;
-    return new MemoiaClient({ ...options, binding: connection.binding });
+    const binding = connection.binding;
+    if (!binding) return null;
+    const send = observeMemoiaTransport("service_binding", (input, init) => binding.fetch(String(input), init));
+    return observeMemoiaClient(new MemoiaClient({ ...options, binding: { fetch: send } }));
   }
-  return new MemoiaClient({ ...options, baseUrl: endpoint, fetch: memoiaTransport(endpoint, connection) });
+  return observeMemoiaClient(new MemoiaClient({ ...options, baseUrl: endpoint, fetch: memoiaSdkTransport(endpoint, connection) }));
 }
 
 export async function memoiaClient(expected?: { endpoint: string; projectId: string }) {

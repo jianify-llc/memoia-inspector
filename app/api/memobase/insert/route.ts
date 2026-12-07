@@ -1,3 +1,4 @@
+import { withProviderInvocation } from "@/lib/provider-observation";
 import { getPlaygroundSigningKey } from "@/utils/memoia/project-credentials";
 import { requestProjectScope } from "@/lib/project-scope";
 import { MemoiaError, type Operation } from "@jianify/memoia";
@@ -8,7 +9,11 @@ import { memoiaApiError } from "@/lib/memoia-api-response";
 import { readJsonObject } from "@/lib/json-body";
 import { readChain } from "@/lib/playground-chain";
 
-export async function POST(req: Request) {
+export async function POST(...args: Parameters<typeof post>) {
+  return withProviderInvocation(() => post(...args));
+}
+
+async function post(req: Request) {
   const originError = rejectCrossOriginMutation(req);
   if (originError) return originError;
   const body = await readJsonObject(req);

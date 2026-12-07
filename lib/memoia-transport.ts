@@ -1,4 +1,5 @@
 import { getCloudflareContext } from "@opennextjs/cloudflare";
+import { observeMemoiaTransport } from "./memoia-observation";
 
 function httpsOrigin(value: string, variable: string): string {
   const url = new URL(value);
@@ -47,4 +48,9 @@ export function memoiaTransport(endpoint: string, { defaultUrl, access } = memoi
     };
   }
   return undefined;
+}
+
+export function memoiaSdkTransport(endpoint: string, connection: ReturnType<typeof memoiaConnection>) {
+  const access = memoiaTransport(endpoint, connection);
+  return observeMemoiaTransport(access ? "access_http" : "http", access ?? ((input, init) => fetch(input, init)));
 }

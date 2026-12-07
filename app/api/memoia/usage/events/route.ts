@@ -1,3 +1,4 @@
+import { withProviderInvocation } from "@/lib/provider-observation";
 import type { UsageEventsQuery } from "@jianify/memoia";
 import { createApiError, createApiResponse } from "@/lib/api-response";
 import { memoiaApiError } from "@/lib/memoia-api-response";
@@ -6,7 +7,11 @@ import { memoiaClient } from "@/utils/memoia/client";
 
 const ALLOWED_QUERY_KEYS = new Set(["date", "limit", "user_id", "cursor"]);
 
-export async function GET(request: Request) {
+export async function GET(...args: Parameters<typeof get>) {
+  return withProviderInvocation(() => get(...args));
+}
+
+async function get(request: Request) {
   try {
     const search = new URL(request.url).searchParams;
     for (const key of search.keys()) {

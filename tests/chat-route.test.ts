@@ -41,7 +41,23 @@ describe("optional Playground model", () => {
 
     const response = await GET();
 
-    expect(await response.json()).toMatchObject({ enabled: true });
+    expect(await response.json()).toMatchObject({ enabled: true, promptCacheContract: false });
+    expect(sdk.memoiaClient).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["gpt-6.1-terra", true],
+    ["gpt-6-terra", true],
+    ["gpt-6.2", false],
+    ["gpt-6.2-terra", false],
+  ])("reports promptCacheContract accurately for %s", async (model, expected) => {
+    vi.stubEnv("OPENAI_API_KEY", "test-key");
+    vi.stubEnv("OPENAI_BASE_URL", "https://api.openai.com/v1");
+    vi.stubEnv("OPENAI_MODEL", model);
+
+    const response = await GET();
+
+    expect(await response.json()).toEqual({ enabled: true, promptCacheContract: expected });
     expect(sdk.memoiaClient).not.toHaveBeenCalled();
   });
 });

@@ -17,8 +17,6 @@ export function chainInput(input: ResponseInput | ResponseOutputItem[]): Respons
       result.push({ type: "function_call_output", call_id: item.call_id, output: item.output });
     } else if ("role" in item && "content" in item) {
       const content = item.content;
-      // Assistant recording time is assigned by the UI after streaming, not evidence in the provider response.
-      if (item.role === "developer" && typeof content !== "string" && content.some(p => "text" in p && p.text.startsWith('<message_metadata ') && p.text.includes('"role":"assistant"'))) continue;
       if (item.role === "assistant") {
         const text = typeof content === "string" ? content : content.map(p => "text" in p ? p.text : "").join("");
         if (!text) continue;

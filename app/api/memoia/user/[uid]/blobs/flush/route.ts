@@ -1,3 +1,4 @@
+import { withProviderInvocation } from "@/lib/provider-observation";
 import { createApiError, createApiResponse } from "@/lib/api-response";
 import { readJsonObject } from "@/lib/json-body";
 import { memoiaApiError } from "@/lib/memoia-api-response";
@@ -6,7 +7,11 @@ import { requestProjectScope } from "@/lib/project-scope";
 import { isValidPathSegment, isValidUserId, rejectDisabledSampleImport } from "@/lib/sample-import";
 import { memoiaClient } from "@/utils/memoia/client";
 
-export async function POST(request: Request, { params }: { params: Promise<{ uid: string }> }) {
+export async function POST(...args: Parameters<typeof post>) {
+  return withProviderInvocation(() => post(...args));
+}
+
+async function post(request: Request, { params }: { params: Promise<{ uid: string }> }) {
   const disabled = rejectDisabledSampleImport();
   if (disabled) return disabled;
   const originError = rejectCrossOriginMutation(request);

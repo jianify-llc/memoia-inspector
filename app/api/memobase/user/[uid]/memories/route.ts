@@ -1,3 +1,4 @@
+import { withProviderInvocation } from "@/lib/provider-observation";
 import { memoiaApiError } from "@/lib/memoia-api-response";
 import { createApiResponse, createApiError } from "@/lib/api-response";
 
@@ -15,7 +16,11 @@ function expectedProject(req: Request) {
  * 获取项目用户画像和事件信息
  * @returns 用户
  */
-export async function GET(req: Request, { params }: { params: Promise<{ uid: string }> }) {
+export async function GET(...args: Parameters<typeof get>) {
+  return withProviderInvocation(() => get(...args));
+}
+
+async function get(req: Request, { params }: { params: Promise<{ uid: string }> }) {
   const { uid } = await params;
   if (!uid) {
     return createApiError("Project not found", 404);
@@ -43,7 +48,11 @@ export async function GET(req: Request, { params }: { params: Promise<{ uid: str
   }
 }
 
-export async function POST(req: Request, { params }: { params: Promise<{ uid: string }> }) {
+export async function POST(...args: Parameters<typeof post>) {
+  return withProviderInvocation(() => post(...args));
+}
+
+async function post(req: Request, { params }: { params: Promise<{ uid: string }> }) {
   const originError = rejectCrossOriginMutation(req);
   if (originError) return originError;
   const expected = expectedProject(req);

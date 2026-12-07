@@ -1,3 +1,4 @@
+import { withProviderInvocation } from "@/lib/provider-observation";
 import { requestProjectScope } from "@/lib/project-scope";
 import { MemoiaError } from "@jianify/memoia";
 import { z } from "zod";
@@ -11,7 +12,11 @@ import { rejectCrossOriginMutation } from "@/lib/mutation-origin";
  * 获取项目用户
  * @returns 用户
  */
-export async function GET(req: Request) {
+export async function GET(...args: Parameters<typeof get>) {
+  return withProviderInvocation(() => get(...args));
+}
+
+async function get(req: Request) {
   try {
     const { searchParams } = new URL(req.url);
     const search = searchParams.get("search") || "";
@@ -36,7 +41,11 @@ export async function GET(req: Request) {
 /**
  * 删除 user
  */
-export async function DELETE(req: Request) {
+export async function DELETE(...args: Parameters<typeof remove>) {
+  return withProviderInvocation(() => remove(...args));
+}
+
+async function remove(req: Request) {
   const originError = rejectCrossOriginMutation(req);
   if (originError) return originError;
   try {
@@ -55,7 +64,11 @@ export async function DELETE(req: Request) {
 }
 
 /** 初始化分两次 HTTP：先持久会话身份，收到回执后才发送 Memoia 创建。 */
-export async function POST(req: Request) {
+export async function POST(...args: Parameters<typeof post>) {
+  return withProviderInvocation(() => post(...args));
+}
+
+async function post(req: Request) {
   const rejected = rejectCrossOriginMutation(req);
   if (rejected) return rejected;
   const body: unknown = await req.json().catch(() => null);
