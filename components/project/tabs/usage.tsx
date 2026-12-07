@@ -16,6 +16,7 @@ import {
   ChartTooltipContent,
 } from "@/components/ui/chart";
 import { Skeleton } from "@/components/ui/skeleton";
+import { UsageEventsSection } from "@/components/project/usage-events-section";
 
 import { Project } from "@/types";
 
@@ -52,7 +53,7 @@ export default function Usage({ project }: { project: Project }) {
   const router = useRouter();
   const t = useTranslations("project");
   // The identity stays local; never render or log the project credential.
-  const owner = `${project.endpoint_url}\0${project.endpoint_token}`;
+  const owner = `${project.endpoint_url}\0${project.project_id || ""}\0${project.endpoint_token}`;
   const [result, setResult] = useState<
     | { owner: string; status: "loading" }
     | { owner: string; status: "error" }
@@ -86,16 +87,7 @@ export default function Usage({ project }: { project: Project }) {
     return () => controller.abort();
   }, [owner, project.endpoint_url, project.project_id, retry, router, t]);
 
-  if (result.owner !== owner || result.status === "loading") {
-    return <Skeleton className="h-[60dvh] w-full" />;
-  }
-  if (result.status === "error") {
-    return <Card><CardContent className="space-y-2 pt-6">
-      <p role="alert">{t("usage.unavailable")}</p>
-      <button onClick={() => setRetry((count) => count + 1)}>{t("retry")}</button>
-    </CardContent></Card>;
-  }
-  const usage = result.usage;
+  const usage = result.owner === owner && result.status === "ready" ? result.usage : [];
   const incomplete = usage.some((day) => day.usage_complete === false);
   const total = {
     tokens: usage.reduce((sum, day) => sum + day.total_input_token + day.total_output_token, 0),
@@ -103,7 +95,17 @@ export default function Usage({ project }: { project: Project }) {
   };
 
   return (
-    <>
+    <div className="space-y-4">
+      {result.owner !== owner || result.status === "loading" ? (
+        <Skeleton className="h-[60dvh] w-full" />
+      ) : result.status === "error" ? (
+        <Card>
+          <CardContent className="space-y-2 pt-6">
+            <p role="alert">{t("usage.unavailable")}</p>
+            <button onClick={() => setRetry((count) => count + 1)}>{t("retry")}</button>
+          </CardContent>
+        </Card>
+      ) : (
         <Card className="!py-0">
           {incomplete && <p role="status" className="px-6 py-3 text-sm text-muted-foreground">{t("usage.incomplete")}</p>}
           <CardHeader className="flex flex-col items-stretch space-y-0 border-b !p-0 sm:flex-row">
@@ -166,6 +168,8 @@ export default function Usage({ project }: { project: Project }) {
             </ChartContainer>
           </CardContent>
         </Card>
-    </>
+      )}
+      <UsageEventsSection project={project} />
+    </div>
   );
 }

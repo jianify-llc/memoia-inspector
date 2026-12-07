@@ -314,8 +314,12 @@ describe("Access-managed project", () => {
     setAssertion(valid);
     values.set("MEMOIA_INSPECTOR_CONNECTION", "worker|manual-key");
     values.set("MEMOBASE_INSPECTOR_USER", "old-manual-user");
-    await expect(getProjectContext()).resolves.toEqual({ endpoint: "worker", projectId: "project-a", token: "" });
-    expect(bindingFetch).toHaveBeenCalledTimes(1);
+    await expect(getProjectContext()).resolves.toEqual({ endpoint: "worker", projectId: "project-a", token: "", sampleImportEnabled: false });
+    vi.stubEnv("INSPECTOR_ENABLE_SAMPLE_IMPORT", "true");
+    await expect(getProjectContext()).resolves.toEqual({ endpoint: "worker", projectId: "project-a", token: "", sampleImportEnabled: true });
+    vi.stubEnv("INSPECTOR_ENABLE_SAMPLE_IMPORT", "false");
+    await expect(getProjectContext()).resolves.toEqual({ endpoint: "worker", projectId: "project-a", token: "", sampleImportEnabled: false });
+    expect(bindingFetch).toHaveBeenCalledTimes(3);
     const [input, init] = bindingFetch.mock.calls[0];
     expect(new Headers(init?.headers ?? input.headers).get("authorization")).toBe("Bearer " + fixtureKey);
     await expect(setLocale("worker", "manual-key")).rejects.toMatchObject({ status: 409 });

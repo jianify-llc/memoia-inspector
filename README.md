@@ -78,6 +78,14 @@ The container image is built for the domain root path and same-origin API calls.
 
 The optional Playground calls a model independently of Memoia. Admin features do not require its `OPENAI_API_KEY`, `OPENAI_BASE_URL`, or `OPENAI_MODEL`; without a configured model, the Playground remains visible but its chat and test-user operations are not started. Enable it through the selected runtime's protected configuration, as described in the deployment guide; this does not reuse Memoia's provider credentials. Set the Memoia project origin and Bearer token through Inspector settings.
 
+### Direct sample import and read-only diagnostics
+
+Set `INSPECTOR_ENABLE_SAMPLE_IMPORT` to literal `"true"` only on authorized local or Test instances to enable stateless test-user creation, direct Blob import/flush, explicit maintenance flush (`POST /api/memoia/user`, `POST /api/memoia/user/[uid]/blobs`, `POST /api/memoia/user/[uid]/blobs/flush`, `POST /api/memoia/user/[uid]/maintenance`) and the **Sample Import** panel in the Playground tab. It is disabled by default (any unset or non-`"true"` value fails closed with HTTP `403` `SAMPLE_IMPORT_DISABLED`), and Online (`deploy-online.yml`) must keep it unset/off. Sample Import does not require `OPENAI_*` or `/api/memobase/insert`'s `chain_receipt`, leaves both endpoints unchanged, reuses existing operator/manual authentication, `x-memoia-endpoint` / `x-memoia-project` verification and same-origin mutation checks, and never automatically replays request bodies on `OUTCOME_UNKNOWN` (recover by querying the original `idempotency_key` via `GET /api/memoia/user/[uid]/operations`). After `fact_flush` produces facts, Memoia triggers `maintenance_flush` automatically after roughly 30 seconds; deleting a user (`DELETE /api/memobase/user/[uid]`) cascades to `usage_events`, so read back usage details before deleting a test UUID.
+
+`POST /api/memoia/user` requires a caller-generated UUID in the `id` field. Keep that UUID before sending the request and use it to check the project's Users list if creation has an unknown outcome. The panel can delete users whose creation it confirmed in the current project session. After a sample write, read the user's usage events before deleting. Manage earlier test users and regular users in **Users**.
+
+Read-only diagnostic routes `POST /api/memoia/user/[uid]/facts/query` and `GET /api/memoia/usage/events` (also rendered under **Usages**) reuse the existing `read` scope, authentication and project header checks (plus same-origin validation on `POST`) without requiring `INSPECTOR_ENABLE_SAMPLE_IMPORT`.
+
 ## Tests and deployment
 
 ```bash

@@ -11,6 +11,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { AssistantSidebar } from "@/components/assistant-ui/assistant-sidebar";
 import { Thread } from "@/components/assistant-ui/thread";
 import { UserMemory } from "@/components/user-memory";
+import SampleImportPanel from "@/components/project/tabs/sample-import-panel";
 
 import { UserProfile, UserEvent } from "@/api/models/memobase";
 
@@ -273,21 +274,25 @@ export default function Playground({ project }: { project: Project }) {
     } finally { setInitializing(false); }
   }
 
-  if (playgroundAvailable !== true) {
-    return (
-      <Card>
-        <CardContent role="status">
-          {playgroundAvailable === null ? t("checking") : t("notConfigured")}
-        </CardContent>
-      </Card>
-    );
-  }
-
-  if (!ready) {
-    return <Card><CardContent role="status">{initializationFailed ? <Button disabled={initializing} onClick={userId.current ? replaceUser : () => void initialize()}>{tProject("retry")}</Button> : t("checking")}</CardContent></Card>;
-  }
-
-  return (
+  const chatView = playgroundAvailable !== true ? (
+    <Card>
+      <CardContent role="status">
+        {playgroundAvailable === null ? t("checking") : t("notConfigured")}
+      </CardContent>
+    </Card>
+  ) : !ready ? (
+    <Card>
+      <CardContent role="status">
+        {initializationFailed ? (
+          <Button disabled={initializing} onClick={userId.current ? replaceUser : () => void initialize()}>
+            {tProject("retry")}
+          </Button>
+        ) : (
+          t("checking")
+        )}
+      </CardContent>
+    </Card>
+  ) : (
     <Card className="py-0 overflow-hidden">
       <CardContent className="px-0 space-y-4">
         <AssistantRuntimeProvider runtime={runtime}>
@@ -318,5 +323,16 @@ export default function Playground({ project }: { project: Project }) {
         </AssistantRuntimeProvider>
       </CardContent>
     </Card>
+  );
+
+  if (project.sample_import_enabled !== true) {
+    return chatView;
+  }
+
+  return (
+    <div className="space-y-4">
+      {chatView}
+      <SampleImportPanel key={JSON.stringify([project.endpoint_url, project.project_id])} project={project} />
+    </div>
   );
 }

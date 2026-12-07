@@ -46,6 +46,7 @@ export default function ProjectPage() {
       endpoint_token: res.token,
       project_id: res.projectId,
       config_yaml: config.data || "",
+      sample_import_enabled: res.sampleImportEnabled === true,
     });
   }, [router]);
 

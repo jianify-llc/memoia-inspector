@@ -34,6 +34,7 @@ vi.mock("@/api/models/memobase", () => ({ getProfile: async () => ({ code: 0, da
   initializePlaygroundUser: (...args: Parameters<typeof state.initialize>) => state.initialize(...args),
   insertMessages: (...args: unknown[]) => state.insert(...args), sealPlaygroundAppend: (...args: unknown[]) => state.seal(...args),
   getPlaygroundAppendStatus: vi.fn(), getPlaygroundImportStatus: (...args: unknown[]) => state.status(...args),
+  scopeHeaders: () => ({}), deleteUserByUid: vi.fn(), getProjectUserMemories: vi.fn(),
 }));
 
 import Playground from "@/components/project/tabs/playground";
