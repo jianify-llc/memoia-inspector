@@ -36,6 +36,7 @@ export interface Project {
   endpoint_token: string;
   config_yaml: string;
   project_id?: string;
+  sample_import_enabled?: boolean;
 }
 
 export interface ProjectUsage {

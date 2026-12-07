@@ -2,6 +2,7 @@ import { MemoiaClient, MemoiaError } from "@jianify/memoia";
 
 import { cookies } from "next/headers";
 import { memoiaConnection, memoiaEndpoint, memoiaTransport } from "@/lib/memoia-transport";
+import { isSampleImportEnabled } from "@/lib/sample-import";
 
 import { COOKIE_NAME, WORKER_COOKIE_NAME, hasManagedProject, projectCredentials } from "./project-credentials";
 
@@ -51,7 +52,12 @@ export async function getProjectContext() {
   const client = clientForCredentials(credentials, connection);
   if (!client) return null;
   const { project_id } = await client.getProjectIdentity();
-  return { endpoint: credentials.endpoint, token: credentials.subject ? "" : credentials.key, projectId: project_id };
+  return {
+    endpoint: credentials.endpoint,
+    token: credentials.subject ? "" : credentials.key,
+    projectId: project_id,
+    sampleImportEnabled: isSampleImportEnabled(),
+  };
 }
 
 export async function setLocale(url: string, key: string) {
