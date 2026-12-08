@@ -15,10 +15,10 @@
   },
   "env": {
     "test": {
-      "name": "luvel-memoia-inspector-test",
+      "name": "memoia-inspector-test",
       "workers_dev": false,
       "preview_urls": false,
-      "services": [{ "binding": "MEMOIA", "service": "luvel-memoia-test" }]
+      "services": [{ "binding": "MEMOIA", "service": "memoia-test" }]
     }
   }
 }
