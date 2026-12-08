@@ -1,15 +1,44 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const worker = "luvel-memoia-inspector-test";
-const memoiaWorker = "luvel-memoia-test";
+const worker = "memoia-inspector-test";
+const memoiaWorker = "memoia-test";
+const requiredSecrets = [
+  "INSPECTOR_ACCESS_AUDIENCE",
+  "INSPECTOR_ACCESS_ISSUER",
+  "INSPECTOR_ACCESS_OPERATOR_EMAIL",
+  "MEMOIA_PROJECT_KEY",
+];
+const runtimeSecretKeys = [...requiredSecrets, "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"];
 type AccessApp = { id: string; domain?: string; self_hosted_domains?: string[]; type?: string; destinations?: Array<{ type?: string; uri?: string; worker_id?: string; overrides?: unknown[] }> };
 type Binding = { name?: string; type?: string; service?: string; environment?: string; entrypoint?: string; text?: string };
 type Env = NodeJS.ProcessEnv;
 type Fetch = typeof fetch;
+
+function runtimeSecrets(env: Env) {
+  const payload: Record<string, string> = {};
+  for (const key of runtimeSecretKeys) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim()) payload[key] = value;
+  }
+  const missing = requiredSecrets.filter(key => !payload[key]);
+  if (missing.length) throw new Error(`Missing required runtime secrets: ${missing.join(", ")}`);
+
+  const issuer = payload.INSPECTOR_ACCESS_ISSUER.trim();
+  const url = URL.parse(issuer);
+  if (url?.protocol !== "https:" || url.origin !== issuer) {
+    throw new Error("INSPECTOR_ACCESS_ISSUER must be an HTTPS origin");
+  }
+  const email = payload.INSPECTOR_ACCESS_OPERATOR_EMAIL.trim();
+  const at = email.indexOf("@");
+  if (at <= 0 || at === email.length - 1 || at !== email.lastIndexOf("@") || /\s/.test(email)) {
+    throw new Error("INSPECTOR_ACCESS_OPERATOR_EMAIL must be a valid email address");
+  }
+  return payload;
+}
 
 function hostMatches(pattern: string | undefined, host: string) {
   if (!pattern) return false;
@@ -35,6 +64,7 @@ function verifyMemoiaBindings(bindings: Binding[] | undefined, scope: string, al
 }
 
 export async function preflight(env: Env, transport: Fetch = fetch, uploadedVersionId?: string) {
+  const secrets = runtimeSecrets(env);
   const { CLOUDFLARE_ACCOUNT_ID: account, CLOUDFLARE_API_TOKEN: token, CF_TEST_PUBLIC_ORIGIN: origin, CF_TEST_ZONE_ID: zone } = env;
   if (!account || !token || !origin || !zone) throw new Error("Missing Cloudflare preflight configuration");
   const url = new URL(origin);
@@ -66,7 +96,14 @@ export async function preflight(env: Env, transport: Fetch = fetch, uploadedVers
   if (uploadedVersionId) {
     const version = await get(`${workerPath}/versions/${uploadedVersionId}`) as { id?: string; resources?: { bindings?: Binding[] } };
     if (version.id !== uploadedVersionId) throw new Error("Uploaded version identity mismatch");
-    verifyMemoiaBindings(version.resources?.bindings, "Uploaded version", allowedHttpOrigin);
+    const bindings = version.resources?.bindings;
+    verifyMemoiaBindings(bindings, "Uploaded version", allowedHttpOrigin);
+    for (const name of Object.keys(secrets)) {
+      const [binding, duplicate] = bindings?.filter(binding => binding.name === name) ?? [];
+      if (binding?.type !== "secret_text" || duplicate) {
+        throw new Error(`Uploaded version must contain exactly one secret_text binding for ${name}`);
+      }
+    }
   }
   const subdomain = await get(`/workers/scripts/${worker}/subdomain`) as { enabled?: boolean; previews_enabled?: boolean };
   if (subdomain.enabled !== false || subdomain.previews_enabled !== false) throw new Error("workers.dev and preview URLs must already be disabled");
@@ -86,20 +123,25 @@ const run: Runner = (file, args, env) => execFileSync(file, args, { env, encodin
 export async function release(env: Env, transport: Fetch = fetch, runner: Runner = run) {
   const sha = env.GITHUB_SHA;
   if (!sha || !/^[a-f0-9]{40}$/.test(sha) || env.GITHUB_REF !== "refs/heads/test") throw new Error("Expected a Test branch candidate SHA");
+  const secrets = runtimeSecrets(env);
+  const childEnv: Env = { ...env, CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV: "false" };
+  for (const key of runtimeSecretKeys) delete childEnv[key];
   const checkHead = () => {
-    const head = runner("git", ["ls-remote", "origin", "refs/heads/test"], env).trim().split(/\s+/)[0];
+    const head = runner("git", ["ls-remote", "origin", "refs/heads/test"], childEnv).trim().split(/\s+/)[0];
     if (head !== sha) throw new Error("Test head changed; candidate is stale");
   };
+  checkHead();
+  await preflight(env, transport);
   const dir = mkdtempSync(resolve(tmpdir(), "inspector-release-"));
   try {
+    chmodSync(dir, 0o700);
     const emptyEnv = resolve(dir, "empty.env");
     const output = resolve(dir, "wrangler.jsonl");
+    const secretsFile = resolve(dir, "secrets.json");
     writeFileSync(emptyEnv, "", { flag: "wx" });
+    writeFileSync(secretsFile, JSON.stringify(secrets), { flag: "wx", mode: 0o600 });
     const cli = resolve("node_modules/.bin/wrangler");
-    const childEnv = { ...env, CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV: "false" };
-    checkHead();
-    await preflight(env, transport);
-    runner(cli, ["versions", "upload", "--env", "test", "--no-x-provision", "--keep-vars", "--env-file", emptyEnv, "--message", sha], { ...childEnv, WRANGLER_OUTPUT_FILE_PATH: output });
+    runner(cli, ["versions", "upload", "--env", "test", "--no-x-provision", "--keep-vars", "--env-file", emptyEnv, "--secrets-file", secretsFile, "--message", sha], { ...childEnv, WRANGLER_OUTPUT_FILE_PATH: output });
     const records = readFileSync(output, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
     const versions = records.filter(record => record.type === "version-upload" && record.worker_name === worker);
     if (versions.length !== 1 || !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(versions[0].version_id)) throw new Error("Uploaded version identity missing or ambiguous");

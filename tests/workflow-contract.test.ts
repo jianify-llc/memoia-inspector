@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import YAML from 'yaml';
 
-type Job = { if?: string; environment?: { name?: string } | string; needs?: string[] | string; uses?: string; 'runs-on'?: string; 'timeout-minutes'?: number; strategy?: { matrix: { include: { arch: string; runner: string }[] } }; steps?: { id?: string; run?: string; uses?: string; with?: Record<string, unknown> }[] };
+type Job = { if?: string; environment?: { name?: string } | string; env?: Record<string, string>; needs?: string[] | string; uses?: string; 'runs-on'?: string; 'timeout-minutes'?: number; strategy?: { matrix: { include: { arch: string; runner: string }[] } }; steps?: { id?: string; run?: string; uses?: string; env?: Record<string, string>; with?: Record<string, unknown> }[] };
 type Workflow = {
   on: {
     push?: { branches?: string[]; tags?: string[] };
@@ -87,6 +87,29 @@ describe('Test and Online release boundaries', () => {
     expect(testWorkflow.jobs['deploy-test'].environment).toMatchObject({ name: 'test' });
     expect(testWorkflow.jobs['deploy-test'].needs).toContain('publish-test');
     expect(readFileSync(resolve(__dirname, '../.github/workflows/deploy-docker-test.yml'), 'utf8')).toContain('INSPECTOR_STAGE=test bash');
+  });
+
+  it('injects Test Worker secrets only into the manually gated release step', () => {
+    const cloudflareWorkflow = workflow('deploy-test.yml');
+    expect(cloudflareWorkflow.on).toEqual({ workflow_dispatch: null });
+    const job = cloudflareWorkflow.jobs.deploy;
+    expect(job.environment).toBe('test');
+    expect(job.if).toBe("${{ vars.ENABLE_CLOUDFLARE_TEST_DEPLOY == 'true' && github.ref == 'refs/heads/test' }}");
+    const steps = job.steps!;
+    expect(steps[0].with?.['persist-credentials']).toBe(false);
+    expect(steps[1].run).toContain('git ls-remote');
+    const releaseStep = steps.at(-1)!;
+    expect(releaseStep.run).toBe('node --experimental-strip-types deploy/cloudflare-release.ts');
+    const keys = [
+      'INSPECTOR_ACCESS_AUDIENCE', 'INSPECTOR_ACCESS_ISSUER', 'INSPECTOR_ACCESS_OPERATOR_EMAIL', 'MEMOIA_PROJECT_KEY',
+      'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_MODEL',
+    ];
+    expect(releaseStep.env).toEqual(Object.fromEntries(keys.map(key => [key, '${{ secrets.' + key + ' }}'])));
+    for (const key of keys) {
+      expect(job.env?.[key]).toBeUndefined();
+      expect(steps.slice(0, -1).every(step => step.env?.[key] === undefined)).toBe(true);
+    }
+    for (const step of steps.filter(step => step.uses)) expect(step.uses).toMatch(/@[0-9a-f]{40}$/);
   });
 
   it('builds only a release-HEAD tag and deploys its validated digest after approval', () => {

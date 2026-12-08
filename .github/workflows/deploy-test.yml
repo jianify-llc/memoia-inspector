@@ -33,4 +33,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec opennextjs-cloudflare build --env test
       - name: Preflight, upload and deploy frozen candidate
+        env:
+          INSPECTOR_ACCESS_AUDIENCE: ${{ secrets.INSPECTOR_ACCESS_AUDIENCE }}
+          INSPECTOR_ACCESS_ISSUER: ${{ secrets.INSPECTOR_ACCESS_ISSUER }}
+          INSPECTOR_ACCESS_OPERATOR_EMAIL: ${{ secrets.INSPECTOR_ACCESS_OPERATOR_EMAIL }}
+          MEMOIA_PROJECT_KEY: ${{ secrets.MEMOIA_PROJECT_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+          OPENAI_MODEL: ${{ secrets.OPENAI_MODEL }}
         run: node --experimental-strip-types deploy/cloudflare-release.ts
