@@ -2,7 +2,7 @@ import { MemoiaError } from "@jianify/memoia";
 import { createRemoteJWKSet, customFetch, errors, jwtVerify } from "jose";
 import { cookies, headers } from "next/headers";
 import { memoiaConnection, memoiaEndpoint } from "@/lib/memoia-transport";
-import { accessVerification, diagnose, list, measureResponse, providerCall, record, safeString } from "@/lib/provider-observation";
+import { accessVerification, diagnose, list, measureResponse, providerCall, record, reportedProviderErrors, safeString } from "@/lib/provider-observation";
 
 export const COOKIE_NAME = "MEMOBASE_INSPECTOR_LOCALE";
 export const WORKER_COOKIE_NAME = "MEMOIA_INSPECTOR_CONNECTION";
@@ -29,14 +29,14 @@ export function accessRemoteKeys(issuer: string) {
         catch (error) {
           const timeout = init.signal?.aborted || (error instanceof Error && error.name === "TimeoutError");
           call.assign(() => ({ error: { code: timeout ? "ERR_JWKS_TIMEOUT" : "JWKS_TRANSPORT_ERROR", message: null } }));
-          call.finish(timeout ? "timeout" : "connection_error", true);
+          call.finish(timeout ? "timeout" : "connection_error");
           throw error;
         }
         call.headers(response);
         if (response.status !== 200) {
           call.assign(() => ({ response_body_bytes: response.body === null ? 0 : null,
             error: { code: "JWKS_HTTP_ERROR", message: `Upstream HTTP ${response.status}` } }));
-          call.finish("http_error", true);
+          call.finish("http_error");
           return response;
         }
         const measured = diagnose(() => measureResponse(response, undefined, raw => {
@@ -45,17 +45,24 @@ export function accessRemoteKeys(issuer: string) {
           call.assign(() => ({ ...measured?.fields(), jwk_count: keys?.length ?? null,
             algorithms: keys ? [...new Set(keys.slice(0, 512).map(key => safeString(record(key)?.alg)).filter(Boolean))] : null,
             error: { code: validShape ? null : "ERR_JWKS_INVALID", message: null } }));
-          call.finish(validShape ? "completed" : "invalid_response", !validShape);
+          call.finish(validShape ? "completed" : "invalid_response");
         }, () => {
           const timeout = init.signal?.aborted === true;
           call.assign(() => ({ ...measured?.fields(), error: { code: timeout ? "ERR_JWKS_TIMEOUT" : "JWKS_INVALID_JSON", message: null } }));
-          call.finish(timeout ? "timeout" : "invalid_response", true);
+          call.finish(timeout ? "timeout" : "invalid_response");
         }));
-        if (!measured || response.body === null) call.finish(response.body === null ? "invalid_response" : "unknown", true);
+        if (!measured || response.body === null) call.finish(response.body === null ? "invalid_response" : "unknown");
         return measured?.response ?? response;
       });
     },
   });
+}
+
+function accessDenied(code: string | null) {
+  const error = new MemoiaError("ACCESS_REQUIRED", 401, false);
+  accessVerification("rejected", code);
+  reportedProviderErrors.add(error);
+  return error;
 }
 
 export async function projectCredentials(cookieStore?: Awaited<ReturnType<typeof cookies>>, connection = memoiaConnection()): Promise<{ endpoint: string; key: string; subject?: string } | null> {
@@ -68,10 +75,7 @@ export async function projectCredentials(cookieStore?: Awaited<ReturnType<typeof
       throw new MemoiaError("MANAGED_PROJECT_UNAVAILABLE", 503, false);
     }
     const assertion = (await headers()).get("cf-access-jwt-assertion");
-    if (!assertion) {
-      accessVerification("rejected", "ASSERTION_REQUIRED");
-      throw new MemoiaError("ACCESS_REQUIRED", 401, false);
-    }
+    if (!assertion) throw accessDenied("ASSERTION_REQUIRED");
     if (verifier?.issuer !== issuer) {
       verifier = { issuer, keys: accessRemoteKeys(issuer) };
     }
@@ -83,8 +87,7 @@ export async function projectCredentials(cookieStore?: Awaited<ReturnType<typeof
       accessVerification("verified", null);
       return { endpoint: "worker", key, subject: payload.sub };
     } catch (error) {
-      accessVerification("rejected", error instanceof errors.JOSEError ? safeString(error.code, 128) : "ACCESS_OPERATOR_REQUIRED");
-      throw new MemoiaError("ACCESS_REQUIRED", 401, false);
+      throw accessDenied(error instanceof errors.JOSEError ? safeString(error.code, 128) : "ACCESS_OPERATOR_REQUIRED");
     }
   }
 

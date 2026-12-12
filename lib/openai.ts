@@ -21,11 +21,13 @@ type LogicalRequest = { attempt: number; current?: Attempt; maxRetries?: number 
 const requestScope = new AsyncLocalStorage<LogicalRequest>();
 const streaming = new WeakMap<object, Attempt>();
 
-function finish(attempt: Attempt, outcome: string) {
+function finish(attempt: Attempt, outcome: string, streamError?: unknown) {
   attempt.call.assign(() => ({ ...attempt.output.fields(), ...attempt.body?.fields(),
     ...(!attempt.statusParsed && attempt.status !== null && (attempt.status < 200 || attempt.status >= 300)
       ? { error: { code: null, type: null, message: `Upstream HTTP ${attempt.status}` } } : {}) }));
-  attempt.call.finish(outcome, !["completed", "cancelled"].includes(outcome), attempt.durationMs);
+  // A stream can still fail after response.completed. Preserve the provider's terminal outcome.
+  if (streamError !== undefined) attempt.call.assign(() => ({ stream_error: true }));
+  attempt.call.finish(outcome, { durationMs: attempt.durationMs, exception: streamError !== undefined });
 }
 
 function classify(attempt: Attempt, error?: unknown): string {
@@ -160,7 +162,7 @@ export function finishPlaygroundStream(stream: Stream<unknown>, cancelled: boole
   const outcome = attempt.terminal ?? (cancelled || attempt.signal?.aborted ? "cancelled" :
     error instanceof SyntaxError || attempt.jsonMediaType ? "invalid_response" :
       error instanceof APIError ? classify(attempt, error) : "stream_interrupted");
-  finish(attempt, outcome);
+  finish(attempt, outcome, error);
 }
 
 /** Optional Playground owns its provider client; management routes never initialize it. */

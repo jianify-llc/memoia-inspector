@@ -13,7 +13,11 @@ type Tracing = { startActiveSpan<T>(name: string, work: (span: Span) => T): T };
 type Invocation = { normal: number; priority: number; pending: number; droppedNormal: number; droppedPriority: number;
   droppedBytes: number; lastDroppedFailure?: { provider: string | null; outcome: string | null }; tracing?: Tracing };
 const invocation = new AsyncLocalStorage<Invocation>();
+// The same exception can reach an API error handler after its provider attempt has been logged.
+export const reportedProviderErrors = new WeakSet<Error>();
 const LINE_BYTES = 16 * 1024;
+const SPAN_ATTRIBUTES = 64;
+const SPAN_BYTES = 8 * 1024;
 const CONTROLS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu;
 const PART_KEYS = ["event", "provider_call_id", "provider", "operation", "transport", "attempt", "trace_id", "span_id", "outcome"];
 
@@ -39,7 +43,7 @@ export function withProviderInvocation<T>(work: () => T): T {
 function finishInvocation(budget: Invocation) {
   if (--budget.pending !== 0 || !budget.droppedBytes) return;
   // Normal and priority events cannot consume the 1 KiB reserved for this bounded summary.
-  diagnose(() => console.warn(JSON.stringify({
+  diagnose(() => console.error(JSON.stringify({
     event: "provider.call.budget_exhausted",
     dropped_normal_count: budget.droppedNormal, dropped_priority_count: budget.droppedPriority,
     dropped_bytes: budget.droppedBytes, last_dropped_failure: budget.lastDroppedFailure ?? null,
@@ -139,7 +143,7 @@ function* splitFields(fields: Fields, limit: number): Generator<Fields> {
   if (size > 2) yield part;
 }
 
-function log(fields: Fields, budget: Invocation | undefined, high: boolean) {
+function log(fields: Fields, budget: Invocation | undefined, failed: boolean) {
   const line = JSON.stringify(fields);
   let lines = [line];
   if (bytes(line) > LINE_BYTES) {
@@ -149,20 +153,30 @@ function log(fields: Fields, budget: Invocation | undefined, high: boolean) {
     lines = parts.map((part, index) => JSON.stringify({ ...header, ...part, part_index: index + 1, part_count: parts.length }));
   }
   if (budget) {
-    const cost = lines.reduce((total, value) => total + bytes(value) + 1, 0);
-    if (cost <= budget.normal + (high ? budget.priority : 0)) {
-      budget.priority -= Math.max(0, cost - budget.normal);
-      budget.normal = Math.max(0, budget.normal - cost);
-    } else {
+    let cost = lines.reduce((total, value) => total + bytes(value) + 1, 0);
+    const available = budget.normal + (failed ? budget.priority : 0);
+    if (cost > available) {
       budget.droppedBytes += cost;
-      if (high) {
-        budget.droppedPriority++;
-        budget.lastDroppedFailure = { provider: safeString(fields.provider, 64), outcome: safeString(fields.outcome, 64) };
-      } else budget.droppedNormal++;
-      return;
+      if (!failed) {
+        budget.droppedNormal++;
+        return;
+      }
+      budget.droppedPriority++;
+      budget.lastDroppedFailure = { provider: safeString(fields.provider, 64), outcome: safeString(fields.outcome, 64) };
+      // A full snapshot can exceed even the failure reserve. Keep its correlation and error code if they fit.
+      const compact = JSON.stringify({ ...Object.fromEntries(PART_KEYS.map(key => [key, fields[key]])),
+        http_status: fields.http_status, error: fields.error, log_fields_omitted: true });
+      cost = bytes(compact) + 1;
+      if (cost > available) return;
+      lines = [compact];
     }
+    budget.priority -= Math.max(0, cost - budget.normal);
+    budget.normal = Math.max(0, budget.normal - cost);
   }
-  for (const value of lines) console.info(value);
+  for (const value of lines) {
+    if (failed) console.error(value);
+    else console.info(value);
+  }
 }
 
 const spanPriority = new Map(("provider operation transport provider_call_id http_method route_template attempt max_attempts max_retries " +
@@ -193,18 +207,23 @@ function spanFields(fields: Fields) {
   for (const [key, value] of Object.entries(fields)) {
     if (key !== "event" && key !== "trace_id" && key !== "span_id") visit(value, escapeKey(key), 1);
   }
+  // Reserve the marker only if the complete encoded attributes actually exceed a limit.
+  if (!omitted && flat.length <= SPAN_ATTRIBUTES) {
+    const complete = Object.fromEntries(flat);
+    if (jsonBytes(complete) <= SPAN_BYTES) return complete;
+  }
   flat.sort(([left], [right]) => (spanPriority.get(left) ?? 100) - (spanPriority.get(right) ?? 100));
   const out: Record<string, Scalar> = Object.create(null);
-  let size = 2, count = 0;
-  for (const [index, [key, value]] of flat.entries()) {
-    const reserve = omitted || index + 1 < flat.length;
+  out.span_fields_omitted = true;
+  let size = jsonBytes(out), count = 1;
+  for (const [key, value] of flat) {
+    if (count >= SPAN_ATTRIBUTES) break;
     const cost = jsonBytes(key) + jsonBytes(value) + 2;
-    if (count >= (reserve ? 63 : 64) || size + cost > 8192 - (reserve ? 32 : 0)) { omitted = true; continue; }
+    if (size + cost > SPAN_BYTES) continue;
     out[key] = value;
     size += cost;
     count++;
   }
-  if (omitted) out.span_fields_omitted = true;
   return out;
 }
 
@@ -251,14 +270,27 @@ export function providerCall(name: string, tags: Fields) {
       });
     },
     elapsed: () => Math.round(performance.now() - start),
-    finish(outcome: string, high = false, durationMs = Math.round(performance.now() - start)) {
+    finish(outcome: string, options: { durationMs?: number; critical?: boolean; exception?: boolean } = {}) {
       if (finished) return;
       finished = true;
       fields.outcome = outcome;
-      fields.duration_ms = durationMs;
-      diagnose(() => span?.setAttributes(spanFields(fields)));
-      diagnose(() => span?.end());
-      diagnose(() => log(fields, budget, high));
+      fields.duration_ms = options.durationMs ?? Math.round(performance.now() - start);
+      const spanComplete = diagnose(() => {
+        if (!span) return false;
+        try {
+          const attributes = spanFields(fields);
+          span.setAttributes(attributes);
+          return !attributes.span_fields_omitted;
+        } finally {
+          span.end();
+        }
+      });
+      const retried = typeof fields.attempt === "number" && fields.attempt > 1;
+      if (spanComplete === undefined) fields.span_error = true;
+      const failed = spanComplete === undefined || options.exception || (outcome !== "completed" && outcome !== "accepted");
+      if (failed || !spanComplete || retried || options.critical) {
+        diagnose(() => log(fields, budget, failed));
+      }
     },
   };
 }
@@ -337,5 +369,5 @@ export function measureResponse(response: Response, onFirstByte?: () => void,
 
 export function accessVerification(outcome: "verified" | "rejected", code: string | null) {
   diagnose(() => log({ event: "cloudflare_access.verify", provider: "cloudflare_access", algorithm: "RS256",
-    issuer_kind: "cloudflare_access_team", outcome, error: { code, message: null } }, invocation.getStore(), false));
+    issuer_kind: "cloudflare_access_team", outcome, error: { code, message: null } }, invocation.getStore(), outcome === "rejected"));
 }

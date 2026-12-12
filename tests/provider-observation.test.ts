@@ -10,6 +10,7 @@ import { observePlaygroundRequest, playgroundClient } from "@/lib/openai";
 import { playgroundStream } from "@/lib/playground-responses";
 import { observeMemoiaClient, observeMemoiaTransport } from "@/lib/memoia-observation";
 import { memoiaSdkTransport } from "@/lib/memoia-transport";
+import { memoiaApiError } from "@/lib/memoia-api-response";
 import { signChain } from "@/lib/playground-chain";
 import { modelResponse } from "@/lib/playground-observation";
 import { providerCall, withProviderInvocation } from "@/lib/provider-observation";
@@ -23,13 +24,12 @@ const canary = "PRIVATE_OBSERVATION_CANARY";
 const model = "new-model/namespace:date";
 const uid = "2a5789fe-15db-4b87-813e-a07cf90ee930";
 let lines: string[];
-let warnings: string[];
+const summaries = () => lines.map(line => JSON.parse(line)).filter(row => row.event === "provider.call.budget_exhausted");
 
 beforeEach(() => {
   lines = [];
-  warnings = [];
   vi.spyOn(console, "info").mockImplementation(line => { lines.push(String(line)); });
-  vi.spyOn(console, "warn").mockImplementation(line => { warnings.push(String(line)); });
+  vi.spyOn(console, "error").mockImplementation(line => { lines.push(String(line)); });
 });
 
 afterEach(() => {
@@ -40,6 +40,13 @@ afterEach(() => {
 });
 
 const events = () => lines.map(line => JSON.parse(line)).filter(row => row.event === "provider.call");
+function captureSpans() {
+  const spans: Record<string, unknown>[] = [];
+  cloudflare.mockReturnValue({ ctx: { tracing: { startActiveSpan: (_: string, work: (span: unknown) => unknown) =>
+    work({ spanContext: () => ({}), setAttributes: (fields: Record<string, unknown>) => spans.push(fields), end() {} }) } } });
+  return spans;
+}
+
 const begin = () => ({ message_id: "fixture-id", memoia_reference: canary });
 const fixtureUsage = {
   input_tokens: 8, output_tokens: 3, total_tokens: 11,
@@ -57,24 +64,31 @@ describe("Playground provider observation", () => {
     const usage = { input_tokens: 8, output_tokens: 3, total_tokens,
       input_tokens_details: { cached_tokens: 0, reported_cached_tokens: 5 }, output_tokens_details: { reasoning_tokens: 1 },
       vendor_details: 7, reported_input_tokens: 23, reported_usage: 42 };
-    const send = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ id: "resp_usage", model, status: "completed", output: [], usage }));
-    const setAttributes = vi.fn();
-    cloudflare.mockReturnValue({ ctx: { tracing: { startActiveSpan: (_: string, work: (span: unknown) => unknown) =>
-      work({ spanContext: () => ({}), setAttributes, end() {} }) } } });
+    const send = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response("retry", { status: 503, headers: { "retry-after-ms": "1" } }))
+      .mockResolvedValueOnce(Response.json({ id: "resp_usage", model, status: "completed", output: [], usage }));
+    const spans = captureSpans();
     const client = modelFetch(send);
     const result = await withProviderInvocation(() => observePlaygroundRequest(() => client.responses.create({ model, input: "fixture" })));
     const complete = total_tokens === 11;
     expect(result.usage).toEqual(usage);
-    expect(events()).toHaveLength(1);
-    expect(events()[0]).toMatchObject({ usage_complete: complete, usage: { input_tokens: complete ? 8 : null,
-      vendor_details: 7, reported_input_tokens: 23, reported_usage: 42, input_tokens_details: { reported_cached_tokens: 5 } } });
-    expect(setAttributes).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ usage_complete: complete, "usage.vendor_details": 7,
-      "usage.reported_input_tokens": 23, "usage.reported_usage": 42, "usage.input_tokens_details.reported_cached_tokens": 5 }));
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(events()).toMatchObject([
+      { attempt: 1, outcome: "http_error", http_status: 503 },
+      { attempt: 2, outcome: "completed", http_status: 200, usage_complete: complete, usage: { input_tokens: complete ? 8 : null,
+        vendor_details: 7, reported_input_tokens: 23, reported_usage: 42, input_tokens_details: { reported_cached_tokens: 5 } } },
+    ]);
+    expect(events().map(row => row.provider_call_id)).toEqual(spans.map(span => span.provider_call_id));
+    expect(console.error).toHaveBeenCalledExactlyOnceWith(lines[0]);
+    expect(console.info).toHaveBeenCalledExactlyOnceWith(lines[1]);
+    expect(spans[1]).not.toHaveProperty("span_fields_omitted");
+    expect(spans[1]).toMatchObject({ usage_complete: complete, "usage.vendor_details": 7,
+      "usage.reported_input_tokens": 23, "usage.reported_usage": 42, "usage.input_tokens_details.reported_cached_tokens": 5 });
     if (complete) {
-      expect(events()[0]).not.toHaveProperty("reported_usage");
+      expect(events()[1]).not.toHaveProperty("reported_usage");
     } else {
-      expect(events()[0].reported_usage).toEqual({ input_tokens: 8, cached_tokens: 0 });
-      expect(setAttributes.mock.calls[0][0]).toMatchObject({ "reported_usage.input_tokens": 8, "reported_usage.cached_tokens": 0 });
+      expect(events()[1].reported_usage).toEqual({ input_tokens: 8, cached_tokens: 0 });
+      expect(spans[1]).toMatchObject({ "reported_usage.input_tokens": 8, "reported_usage.cached_tokens": 0 });
     }
   });
 
@@ -195,6 +209,24 @@ describe("Playground provider observation", () => {
     expect(lines.join()).not.toContain(canary);
   });
 
+  it("logs a stream exception after completion without changing the provider outcome", async () => {
+    const spans = captureSpans();
+    const event = { type: "response.completed", response: { id: "resp_done", status: "completed", output: [] } };
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(`data: ${JSON.stringify(event)}\n\n`,
+      { headers: { "content-type": "text/event-stream" } }));
+    const client = modelFetch(fetch);
+    const browser = withProviderInvocation(() => playgroundStream(signal => observePlaygroundRequest(() =>
+      client.responses.create({ model, stream: true, input: canary }, { signal })), {}, begin(), () => { throw new Error(canary); }));
+    expect(await browser.text()).toContain("Internal Server Error");
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(spans).toMatchObject([{ response_id: "resp_done", outcome: "completed" }]);
+    expect(spans[0]).not.toHaveProperty("span_fields_omitted");
+    expect(events()).toMatchObject([{ outcome: "completed", stream_error: true, provider_call_id: spans[0].provider_call_id }]);
+    expect(console.error).toHaveBeenCalledExactlyOnceWith(lines[0]);
+    expect(console.info).not.toHaveBeenCalled();
+    expect(JSON.stringify(spans) + lines.join()).not.toContain(canary);
+  });
+
   it("keeps contradictory reported totals while marking normalized usage unknown", () => {
     expect(modelResponse({ usage: { input_tokens: 5, output_tokens: 3, total_tokens: 99,
       input_tokens_details: { cached_tokens: 1, "vendor:billable": 0 }, output_tokens_details: { reasoning_tokens: 1 } } }, 200))
@@ -245,6 +277,7 @@ describe("Playground provider observation", () => {
   });
 
   it("records browser cancellation before provider headers without fabricating a status", async () => {
+    const spans = captureSpans();
     let markStarted!: () => void;
     const started = new Promise<void>(resolve => { markStarted = resolve; });
     const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async (_url, options) => new Promise((_resolve, reject) => {
@@ -256,7 +289,8 @@ describe("Playground provider observation", () => {
       client.responses.create({ model, stream: true, input: canary }, { signal })), {}, begin()));
     await started;
     await browser.body!.cancel();
-    await vi.waitFor(() => expect(events()[0]).toMatchObject({ outcome: "cancelled", http_status: null, response_body_bytes: null }));
+    await vi.waitFor(() => expect(events()).toMatchObject([{ outcome: "cancelled", http_status: null, response_body_bytes: null }]));
+    expect(spans).toMatchObject([{ outcome: "cancelled", provider_call_id: events()[0].provider_call_id }]);
     expect(fetch).toHaveBeenCalledOnce();
   });
 });
@@ -303,12 +337,11 @@ describe("Memoia and Access observation", () => {
     expect(JSON.parse(String(send.mock.calls[1][1]?.body))).toMatchObject({ source_id: sourceId,
       idempotency_key: append ? `playground:append:${idempotencyKey}` : idempotencyKey,
       messages: [{ message_id: messageId, occurred_at: occurredAt }] });
-    expect(events()).toHaveLength(2);
-    expect(events()[1]).toMatchObject({ operation: "blob.import", http_status: 202, operation_status: "staged",
-      request: { has_source_id: true, has_idempotency_key: true, messages: { 0: { has_message_id: true } } },
-      response: { operation_id: operationId, has_source_id: true, has_blob_id: true } });
+    expect(events()).toEqual([]);
     expect(setAttributes).toHaveBeenCalledTimes(2);
-    expect(setAttributes.mock.calls[1][0]).toMatchObject({ "request.has_source_id": true, "request.has_idempotency_key": true,
+    expect(setAttributes.mock.calls[0][0]).toMatchObject({ operation: "project.identity", outcome: "completed" });
+    expect(setAttributes.mock.calls[1][0]).toMatchObject({ operation: "blob.import", http_status: 202, outcome: "accepted",
+      "request.has_source_id": true, "request.has_idempotency_key": true,
       "request.messages.0.has_message_id": true, "response.operation_id": operationId,
       "response.has_source_id": true, "response.has_blob_id": true, operation_status: "staged" });
     for (const label of [sourceId, idempotencyKey, messageId]) {
@@ -317,7 +350,7 @@ describe("Memoia and Access observation", () => {
     }
   });
 
-  it("keeps validated Memoia usage rows and Profile, Fact, Event and Source metadata without their content", async () => {
+  it.each(["Worker", "Node"])("keeps validated Memoia usage and memory metadata without content in %s", async runtime => {
     const created_at = "2026-12-07T00:00:00Z";
     const row = { id: uid, user_id: uid, occurred_at: created_at, kind: "agent_loop", provider: "openai",
       model: "new:gateway-small", service_tier: "priority", input_tokens: 5, output_tokens: 3,
@@ -348,9 +381,7 @@ describe("Memoia and Access observation", () => {
       .mockResolvedValueOnce(Response.json({ id: uid, created_at, private_user_field: canary }));
     const client = observeMemoiaClient(new MemoiaClient({ baseUrl: "https://fixture.invalid", apiKey: canary,
       fetch: observeMemoiaTransport("http", send) }));
-    const setAttributes = vi.fn();
-    cloudflare.mockReturnValue({ ctx: { tracing: { startActiveSpan: (_: string, work: (span: unknown) => unknown) =>
-      work({ spanContext: () => ({}), setAttributes, end() {} }) } } });
+    const spans = runtime === "Worker" ? captureSpans() : undefined;
     await withProviderInvocation(async () => {
       await client.listUsageEvents({ date: "2026-12-07", cursor: canary });
       await client.queryProfiles(uid, { topic, sub_topic, query: canary });
@@ -361,6 +392,19 @@ describe("Memoia and Access observation", () => {
       await client.getContext(uid, { query: canary });
       await client.getUser(uid);
     });
+    for (const label of [canary, sourceMessageId, timeMessageId]) {
+      expect(JSON.stringify(spans ?? lines)).not.toContain(label);
+    }
+    if (spans) {
+      expect(events()).toEqual([]);
+      expect(spans).toHaveLength(8);
+      expect(spans[0]).toMatchObject({ "response.usage.0.model": row.model,
+        "response.usage.0.service_tier": row.service_tier, "response.usage.0.occurred_at": row.occurred_at });
+      expect(spans[2]).toMatchObject({ "response.facts.0.evidence.source_messages.0.has_message_id": true,
+        "response.facts.0.evidence.fact_time.evidence.0.has_message_id": true });
+      return;
+    }
+    expect(events()).toHaveLength(8);
     expect(events()[0]).toMatchObject({ operation: "usage.list_events", request: { has_cursor: true },
       response: { has_next_cursor: true, usage_row_count: 1, usage: { 0: row } } });
     expect(events()[1]).toMatchObject({ request: { topic, sub_topic, has_query: true },
@@ -374,24 +418,18 @@ describe("Memoia and Access observation", () => {
       provider_details: { "vendor/tokens": 8, prompt: 5, token: 3 } } } } });
     expect(events()[6]).toMatchObject({ request: { has_query: true }, response: { entries_count: 1 } });
     expect(events()[7]).toMatchObject({ response: { id: uid, created_at } });
-    expect(setAttributes.mock.calls[0][0]).toMatchObject({ "response.usage.0.model": row.model,
-      "response.usage.0.service_tier": row.service_tier, "response.usage.0.occurred_at": row.occurred_at });
-    expect(setAttributes.mock.calls[2][0]).toMatchObject({ "response.facts.0.evidence.source_messages.0.has_message_id": true,
-      "response.facts.0.evidence.fact_time.evidence.0.has_message_id": true });
-    for (const label of [canary, sourceMessageId, timeMessageId]) {
-      expect(lines.join()).not.toContain(label);
-      expect(JSON.stringify(setAttributes.mock.calls)).not.toContain(label);
-    }
   });
 
   it("keeps an accepted operation's execution failure separate from acceptance", async () => {
+    const spans = captureSpans();
     const payload = { operation_id: uid, source_id: "source-1", blob_id: uid, kind: "import", status: "failed", result: null,
       error: { code: "execution_failed", retryable: true } };
     const send = vi.fn<typeof fetch>().mockResolvedValue(Response.json(payload));
     const client = observeMemoiaClient(new MemoiaClient({ baseUrl: "https://fixture.invalid", apiKey: canary,
       fetch: observeMemoiaTransport("http", send) }));
     await expect(withProviderInvocation(() => client.getOperation(uid, uid))).resolves.toEqual(payload);
-    expect(events()[0]).toMatchObject({ http_status: 200, outcome: "business_error", provider_accepted: true,
+    expect(spans).toMatchObject([{ outcome: "business_error" }]);
+    expect(events()[0]).toMatchObject({ provider_call_id: spans[0].provider_call_id, http_status: 200, outcome: "business_error", provider_accepted: true,
       operation_status: "failed", operation_type: "import", retryable: true, error: { code: "execution_failed" },
       response: { operation_id: uid, has_source_id: true, has_blob_id: true, kind: "import", status: "failed", result: null,
         error: { code: "execution_failed", retryable: true } } });
@@ -439,6 +477,9 @@ describe("Memoia and Access observation", () => {
       : client.getProjectIdentity(options))).catch(error => error);
     expect(thrown).toBeInstanceOf(MemoiaError);
     expect(thrown).toBe(originalError);
+    memoiaApiError(thrown);
+    expect(console.error).toHaveBeenCalledExactlyOnceWith(lines[0]);
+    expect(console.info).not.toHaveBeenCalled();
     expect(thrown).toMatchObject({ status, code: "INVALID_RESPONSE", outcome: write ? "unknown" : "rejected", retryable: false });
     expect(send).toHaveBeenCalledOnce();
     expect(events()[0]).toMatchObject({ http_status: status, outcome, error_phase: "response_body",
@@ -497,23 +538,76 @@ describe("Memoia and Access observation", () => {
       ? { ...options, binding: { fetch: observeMemoiaTransport(transport, send) } }
       : { ...options, baseUrl: origin, fetch: memoiaSdkTransport(origin, { managed: true, defaultUrl: origin,
         binding: undefined, access: transport === "access_http" ? access : undefined }) }));
+    const spans = captureSpans();
     await withProviderInvocation(async () => {
       await expect(client.listUsers({ limit: 1, offset: 0, order_by: "event_count", order_desc: false, search: canary })).resolves.toEqual({ users: [], count: 0 });
       await expect(client.deleteProfile(uid, canary)).resolves.toBeUndefined();
       await expect(client.getOperationByKey(uid, canary)).rejects.toMatchObject({ status: 404, code: "missing" });
       await expect(client.getProjectIdentity()).resolves.toEqual({ project_id: "test" });
     });
-    expect(events()).toHaveLength(5);
-    expect(events()[0]).toMatchObject({ transport, operation: "user.list", route_template: "/api/users", http_status: 200,
-      response_body_bytes: Buffer.byteLength(body), request: { limit: 1, offset: 0, order_by: "event_count", has_search: true, order_desc: false },
-      has_access_auth: transport === "access_http", response: { users_count: 0, count: 0 } });
-    expect(events()[1]).toMatchObject({ transport, operation: "profile.delete", route_template: "/api/users/:uid/profiles/:profile_id", http_status: 204, response_body_bytes: 0 });
-    expect(events()[2]).toMatchObject({ transport, operation: "operation.get_by_key", http_status: 404, error: { code: "missing", message: "Upstream HTTP 404" } });
-    expect(events()[3]).toMatchObject({ transport, operation: "project.identity", http_status: 503, attempt: 1, retryable: true });
-    expect(events()[4]).toMatchObject({ transport, operation: "project.identity", http_status: 200, attempt: 2 });
+    expect(spans).toHaveLength(5);
+    expect(spans[0]).toMatchObject({ transport, operation: "user.list", route_template: "/api/users", http_status: 200,
+      response_body_bytes: Buffer.byteLength(body), "request.limit": 1, "request.offset": 0, "request.order_by": "event_count",
+      "request.has_search": true, "request.order_desc": false, has_access_auth: transport === "access_http",
+      "response.users_count": 0, "response.count": 0 });
+    expect(spans[1]).toMatchObject({ transport, operation: "profile.delete", route_template: "/api/users/:uid/profiles/:profile_id", http_status: 204, response_body_bytes: 0 });
+    expect(events()).toMatchObject([
+      { transport, operation: "operation.get_by_key", http_status: 404, error: { code: "missing", message: "Upstream HTTP 404" } },
+      { transport, operation: "project.identity", http_status: 503, attempt: 1, retryable: true },
+      { transport, operation: "project.identity", http_status: 200, attempt: 2, outcome: "completed" },
+    ]);
+    expect(events().map(event => event.provider_call_id)).toEqual(spans.slice(2).map(span => span.provider_call_id));
+    expect(vi.mocked(console.error).mock.calls).toEqual([[lines[0]], [lines[1]]]);
+    expect(console.info).toHaveBeenCalledExactlyOnceWith(lines[2]);
+    expect(JSON.stringify(spans)).not.toContain(canary);
+    expect(JSON.stringify(spans)).not.toContain(uid);
     expect(send.mock.calls.every(([, init]) => init?.redirect === "manual")).toBe(true);
     expect(lines.join()).not.toContain(canary);
     expect(lines.join()).not.toContain(uid);
+  });
+
+  it("logs privileged changes, erasure, evidence edits and explicit retries without credentials or caller IDs", async () => {
+    const spans = captureSpans();
+    const project = { project_id: "test", status: "active", created_at: "2026-12-07T00:00:00Z" };
+    const key = { key_id: uid, name: canary, scopes: ["read"], token: canary, expires_at: null, revoked_at: null, created_at: project.created_at };
+    const receipt = { operation_id: uid, status: "processing", source_id: canary, blob_id: canary, error: null, result: null };
+    const send = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(project, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({ ...project, status: "suspended" }))
+      .mockResolvedValueOnce(Response.json(key, { status: 201 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(Response.json({ ...receipt, kind: "retract" }, { status: 202 }))
+      .mockResolvedValueOnce(Response.json({ ...receipt, kind: "correct" }, { status: 202 }))
+      .mockResolvedValueOnce(Response.json({ ...receipt, kind: "correct" }, { status: 202 }))
+      .mockResolvedValueOnce(Response.json({ ...receipt, kind: "fact_flush" }, { status: 202 }))
+      .mockResolvedValueOnce(Response.json({ user_id: uid, forgotten: true }));
+    const client = observeMemoiaClient(new MemoiaClient({ baseUrl: "https://fixture.invalid", apiKey: canary,
+      fetch: observeMemoiaTransport("http", send) }));
+    await withProviderInvocation(async () => {
+      await client.createProject({ project_id: "test" });
+      await client.updateProject("test", { status: "suspended" });
+      expect(await client.createKey("test", { name: canary, scopes: ["read"] })).toEqual(key);
+      await client.revokeKey("test", uid);
+      await client.updateConfig({ profile_config: canary });
+      await client.deleteMessages(uid, canary, { idempotency_key: canary, message_ids: [canary] });
+      const correction = { idempotency_key: canary, reason: canary, expected_revision: 1 };
+      await client.updateFact(uid, uid, { ...correction, content: canary, subject: canary, reporter: canary,
+        certainty: "asserted", support_groups: [[canary]], fact_time: null });
+      await client.deleteFact(uid, uid, correction);
+      await client.retryOperation(uid, uid);
+      await client.forgetUser(uid);
+    });
+    expect(send).toHaveBeenCalledTimes(10);
+    expect(console.info).toHaveBeenCalledTimes(10);
+    expect(console.error).not.toHaveBeenCalled();
+    expect(events().map(row => row.operation)).toEqual(["project.create", "project.update", "key.create", "key.revoke",
+      "config.update", "source.delete_messages", "fact.update", "fact.delete", "operation.retry", "user.forget"]);
+    expect(events().map(row => row.provider_call_id)).toEqual(spans.map(span => span.provider_call_id));
+    expect(events()[5]).toMatchObject({ outcome: "accepted", request: { has_idempotency_key: true, message_ids_count: 1 },
+      response: { has_source_id: true, has_blob_id: true } });
+    expect(events()[8]).toMatchObject({ outcome: "accepted", attempt: 1, max_attempts: 1 });
+    expect(JSON.stringify(spans) + lines.join()).not.toContain(canary);
   });
 
   it("preserves unknown write timeouts and does not replay Fact content", async () => {
@@ -535,14 +629,22 @@ describe("Memoia and Access observation", () => {
     const body = JSON.stringify({ keys: [{ alg: "RS256", kty: "RSA", n: canary, e: canary, kid: canary }] });
     const send = vi.fn<typeof fetch>().mockResolvedValue(new Response(body));
     vi.stubGlobal("fetch", send);
+    const spans = captureSpans();
     const keys = accessRemoteKeys("https://fixture.cloudflareaccess.com");
     await withProviderInvocation(() => keys.reload());
     expect(keys.fresh).toBe(true);
     expect(send).toHaveBeenCalledOnce();
-    expect(events()[0]).toMatchObject({ provider: "cloudflare_access", operation: "jwks.fetch", route_template: "/cdn-cgi/access/certs",
-      timeout_ms: 5000, http_status: 200, outcome: "completed", jwk_count: 1, algorithms: ["RS256"], response_body_bytes: Buffer.byteLength(body) });
+    expect(events()).toEqual([]);
+    expect(spans).toMatchObject([{ provider: "cloudflare_access", operation: "jwks.fetch", route_template: "/cdn-cgi/access/certs",
+      timeout_ms: 5000, http_status: 200, outcome: "completed", jwk_count: 1, algorithms: '["RS256"]', response_body_bytes: Buffer.byteLength(body) }]);
+    expect(JSON.stringify(spans)).not.toContain(canary);
+    expect(JSON.stringify(spans)).not.toContain("fixture.cloudflareaccess.com");
+    send.mockResolvedValueOnce(new Response(canary, { status: 503 }));
+    await expect(withProviderInvocation(() => keys.reload())).rejects.toThrow();
+    expect(events()).toMatchObject([{ operation: "jwks.fetch", http_status: 503, outcome: "http_error", provider_call_id: spans[1].provider_call_id }]);
+    expect(console.error).toHaveBeenCalledExactlyOnceWith(lines[0]);
+    expect(console.info).not.toHaveBeenCalled();
     expect(lines.join()).not.toContain(canary);
-    expect(lines.join()).not.toContain("fixture.cloudflareaccess.com");
   });
 
   it("records assertion verification separately even when JOSE reuses cached keys", async () => {
@@ -566,7 +668,10 @@ describe("Memoia and Access observation", () => {
     await expect(withProviderInvocation(() => projectCredentials(undefined, connection))).resolves.toMatchObject({ endpoint: "worker" });
     const invalid = await sign("another@fixture.invalid");
     vi.mocked(headers).mockResolvedValue(new Headers({ "cf-access-jwt-assertion": invalid }));
-    await expect(withProviderInvocation(() => projectCredentials(undefined, connection))).rejects.toMatchObject({ code: "ACCESS_REQUIRED" });
+    const denied = await withProviderInvocation(() => projectCredentials(undefined, connection)).catch(error => error);
+    expect(denied).toMatchObject({ code: "ACCESS_REQUIRED" });
+    expect(memoiaApiError(denied).status).toBe(401);
+    expect(console.error).toHaveBeenCalledExactlyOnceWith(lines[2]);
     expect(send).toHaveBeenCalledOnce();
     expect(events()).toHaveLength(1);
     const checks = lines.map(line => JSON.parse(line)).filter(row => row.event === "cloudflare_access.verify");
@@ -576,6 +681,52 @@ describe("Memoia and Access observation", () => {
 });
 
 describe("provider observation budgets and isolation", () => {
+  it("logs only actual overflow at 64 attributes and 8192 UTF-8 bytes", async () => {
+    const spans = captureSpans();
+    const metrics = (count: number, value: unknown) => Object.fromEntries(Array.from({ length: count }, (_, i) => [`m${i}`, value]));
+    const wide = { ...metrics(31, "测".repeat(82)), tail: "" };
+    const envelope = { provider_call_id: uid, outcome: "completed", duration_ms: 1 };
+    wide.tail = "x".repeat(8192 - Buffer.byteLength(JSON.stringify({ ...envelope, ...wide })));
+    const overflow = { ...wide, tail: wide.tail + "x" };
+    const extra = metrics(62, 0);
+    await withProviderInvocation(async () => {
+      for (const fields of [metrics(61, 0), extra, wide, overflow]) {
+        const call = providerCall("test", fields);
+        await call.run(async () => 1);
+        call.finish("completed", { durationMs: 1 });
+      }
+    });
+    expect(spans).toHaveLength(4);
+    expect(Object.keys(spans[0])).toHaveLength(64);
+    expect(spans[0]).not.toHaveProperty("span_fields_omitted");
+    expect(Buffer.byteLength(JSON.stringify(spans[2]))).toBe(8192);
+    expect(spans[2]).not.toHaveProperty("span_fields_omitted");
+    for (const span of [spans[1], spans[3]]) {
+      expect(span.span_fields_omitted).toBe(true);
+      expect(Object.keys(span).length).toBeLessThanOrEqual(64);
+      expect(Buffer.byteLength(JSON.stringify(span))).toBeLessThanOrEqual(8192);
+    }
+    expect(events()).toMatchObject([
+      { ...extra, provider_call_id: spans[1].provider_call_id },
+      { ...overflow, provider_call_id: spans[3].provider_call_id },
+    ]);
+  });
+
+  it("emits a single full snapshot when failure, retry and a long attribute overlap", async () => {
+    const spans = captureSpans();
+    const request = { flags: ["测".repeat(85)] };
+    await withProviderInvocation(async () => {
+      const call = providerCall("test", { attempt: 2, request });
+      await call.run(async () => 1);
+      call.finish("http_error");
+      call.finish("http_error");
+    });
+    expect(spans).toMatchObject([{ attempt: 2, outcome: "http_error", span_fields_omitted: true }]);
+    expect(events()).toMatchObject([{ request, attempt: 2, outcome: "http_error", provider_call_id: spans[0].provider_call_id }]);
+    expect(console.error).toHaveBeenCalledExactlyOnceWith(lines[0]);
+    expect(console.info).not.toHaveBeenCalled();
+  });
+
   it("splits INFO events, preserves safe integer keys, and caps and escapes Span attributes", async () => {
     const usage = Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`metric${i.toString().padStart(4, "0")}:${"x".repeat(70)}`, i]));
     const setAttributes = vi.fn();
@@ -620,7 +771,7 @@ describe("provider observation budgets and isolation", () => {
     const browser = await withProviderInvocation(async () => {
       const emit = (size: number, priority = false) => {
         const call = providerCall("test", { provider: "memoia", operation: "test", data: Array.from({ length: size }, () => "x".repeat(200)) });
-        call.finish(priority ? "http_error" : "completed", priority);
+        call.finish(priority ? "http_error" : "completed");
       };
       for (let i = 0; i < 11; i++) emit(80);
       emit(45);
@@ -630,19 +781,37 @@ describe("provider observation budgets and isolation", () => {
       return playgroundStream(signal => observePlaygroundRequest(() =>
         client.responses.create({ model, stream: true, input: canary }, { signal })), {}, begin());
     });
-    expect(warnings).toEqual([]);
+    expect(summaries()).toEqual([]);
     releaseModel();
     expect(await browser.text()).toContain("Internal Server Error");
-    const totalBytes = [...lines, ...warnings].reduce((total, line) => total + Buffer.byteLength(line) + 1, 0);
+    const totalBytes = lines.reduce((total, line) => total + Buffer.byteLength(line) + 1, 0);
     expect(totalBytes).toBeLessThanOrEqual(192 * 1024);
     expect(totalBytes).toBeGreaterThan(184 * 1024);
-    const logged = (outcome: string) => new Set(events().filter(row => row.outcome === outcome).map(row => row.provider_call_id)).size;
+    const logged = (outcome: string) => new Set(events().filter(row => row.outcome === outcome && !row.log_fields_omitted)
+      .map(row => row.provider_call_id)).size;
+    expect(events().some(row => row.outcome === "http_error" && row.log_fields_omitted)).toBe(true);
     expect(logged("http_error")).toBeGreaterThan(0);
     expect(logged("incomplete")).toBe(0);
-    expect(warnings.map(line => JSON.parse(line))).toEqual([expect.objectContaining({
+    expect(console.error).toHaveBeenLastCalledWith(lines.at(-1));
+    expect(summaries()).toEqual([expect.objectContaining({
       event: "provider.call.budget_exhausted", dropped_normal_count: 13 - logged("completed"),
       dropped_priority_count: 32 - logged("http_error"), last_dropped_failure: { provider: "openai", outcome: "incomplete" },
     })]);
+  });
+
+  it("preserves the application result and reports a broken Span sink once at error level", async () => {
+    const end = vi.fn();
+    cloudflare.mockReturnValue({ ctx: { tracing: { startActiveSpan: (_: string, work: (span: unknown) => unknown) =>
+      work({ spanContext: () => ({}), setAttributes() { throw new Error(canary); }, end }) } } });
+    await withProviderInvocation(async () => {
+      const call = providerCall("test", { provider: "memoia" });
+      expect(await call.run(async () => 42)).toBe(42);
+      call.finish("completed");
+    });
+    expect(end).toHaveBeenCalledOnce();
+    expect(console.error).toHaveBeenCalledExactlyOnceWith(lines[0]);
+    expect(events()).toMatchObject([{ outcome: "completed", span_error: true }]);
+    expect(lines.join()).not.toContain(canary);
   });
 
   it("isolates projector, formatter, sink and all Span calls from the business result and error", async () => {
@@ -653,6 +822,7 @@ describe("provider observation budgets and isolation", () => {
       throw telemetryError;
     } } } });
     vi.mocked(console.info).mockImplementation(() => { throw telemetryError; });
+    vi.mocked(console.error).mockImplementation(() => { throw telemetryError; });
     const work = vi.fn().mockResolvedValueOnce(42).mockRejectedValueOnce(businessError);
     await withProviderInvocation(async () => {
       const ok = providerCall("test", { provider: "memoia" });
@@ -661,7 +831,7 @@ describe("provider observation budgets and isolation", () => {
       ok.finish("completed");
       const bad = providerCall("test", { provider: "memoia", invalid: { toJSON() { throw telemetryError; } } });
       await expect(bad.run(work)).rejects.toBe(businessError);
-      bad.finish("http_error", true);
+      bad.finish("http_error");
     });
     expect(work).toHaveBeenCalledTimes(2);
   });
