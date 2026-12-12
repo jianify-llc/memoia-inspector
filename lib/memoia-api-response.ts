@@ -1,11 +1,15 @@
 import { MemoiaError } from "@jianify/memoia";
 import { createApiError } from "@/lib/api-response";
-import { diagnose, safeString } from "@/lib/provider-observation";
+import { diagnose, reportedProviderErrors, safeString } from "@/lib/provider-observation";
 
 /** Report classified errors, never provider bodies, project tokens or message text. */
 export function memoiaApiError(error: unknown, { passThrough503 = false }: { passThrough503?: boolean } = {}) {
   if (error instanceof MemoiaError) {
-    diagnose(() => console.warn("Memoia management request failed", { code: safeString(error.code, 128), status: error.status, outcome: error.outcome }));
+    if (!reportedProviderErrors.has(error)) {
+      diagnose(() => console.error("Memoia management request failed", {
+        code: safeString(error.code, 128), status: error.status, outcome: error.outcome,
+      }));
+    }
     if (error.code === "INVALID_INPUT") return createApiError(error.code, 400);
     const { status } = error;
     const passThrough = status !== null &&

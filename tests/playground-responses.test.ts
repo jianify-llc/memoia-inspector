@@ -54,13 +54,15 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks(); cloudflareContext.mockReset(); });
 
 describe("Playground final Responses HTTP contract", () => {
-  it("keeps browser tool keys out of both telemetry sinks and streams past an unknown SSE event", async () => {
+  it.each([false, true])("keeps browser tool keys private past an unknown SSE event (overflow=%s)", async overflow => {
     const email = "synthetic-tool@fixture.invalid";
     const freeText = "private arbitrary tool key";
     const setAttributes = vi.fn();
     cloudflareContext.mockReturnValue({ ctx: { tracing: { startActiveSpan: (_: string, work: (span: unknown) => unknown) =>
       work({ spanContext: () => ({ traceId: "1".repeat(32), spanId: "2".repeat(16) }), setAttributes, end() {} }) } } });
     const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    if (overflow) Object.assign((events[1] as { response: object }).response,
+      Object.fromEntries(Array.from({ length: 64 }, (_, i) => [`metric_${i}`, i])));
     events.unshift({ type: { toString: "not a function" }, output_index: 0 });
     const parameters = { type: "object", properties: {} };
     const { response, text } = await send([{ role: "user", content: "hello" }], {
@@ -72,12 +74,19 @@ describe("Playground final Responses HTTP contract", () => {
     const decoded = await AssistantMessageStream.fromAssistantStream(AssistantStream.fromResponse(new Response(text), new DataStreamDecoder())).unstable_result();
     expect(decoded.status).toEqual({ type: "complete", reason: "stop" });
     expect(decoded.content).toContainEqual(expect.objectContaining({ type: "text", text: "hello" }));
-    expect(info).toHaveBeenCalledOnce();
-    expect(JSON.parse(info.mock.calls[0][0])).toMatchObject({ outcome: "completed",
-      request: { tool_names: [], tool_types: ["function"], custom_tool_count: 2, tool_count: 2 } });
-    expect(setAttributes).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      outcome: "completed", "request.tool_types": '["function"]', "request.custom_tool_count": 2, "request.tool_count": 2,
-    }));
+    expect(setAttributes).toHaveBeenCalledOnce();
+    const attributes = setAttributes.mock.calls[0][0];
+    expect(attributes.outcome).toBe("completed");
+    if (overflow) {
+      expect(attributes.span_fields_omitted).toBe(true);
+      expect(info).toHaveBeenCalledOnce();
+      expect(JSON.parse(info.mock.calls[0][0])).toMatchObject({ outcome: "completed", provider_call_id: attributes.provider_call_id,
+        request: { tool_names: [], tool_types: ["function"], custom_tool_count: 2, tool_count: 2 }, response: { metric_63: 63 } });
+    } else {
+      expect(attributes).toMatchObject({ "request.tool_types": '["function"]', "request.custom_tool_count": 2, "request.tool_count": 2 });
+      expect(attributes).not.toHaveProperty("span_fields_omitted");
+      expect(info).not.toHaveBeenCalled();
+    }
     for (const captured of [info.mock.calls, setAttributes.mock.calls]) {
       expect(JSON.stringify(captured)).not.toContain(email);
       expect(JSON.stringify(captured)).not.toContain(freeText);
@@ -354,7 +363,7 @@ describe("Playground final Responses HTTP contract", () => {
   });
 
   it("cancels a provider request still waiting for headers", async () => {
-    const errors = vi.spyOn(console, "error");
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
     let signal: AbortSignal | undefined;
     vi.stubGlobal("fetch", (_url: unknown, init: RequestInit) => new Promise((_resolve, reject) => {
       signal = init.signal!;
@@ -370,7 +379,8 @@ describe("Playground final Responses HTTP contract", () => {
     await reader.cancel();
     expect(signal!.aborted).toBe(true);
     await new Promise<void>(resolve => setImmediate(resolve));
-    expect(errors).not.toHaveBeenCalled();
+    expect(errors).toHaveBeenCalledOnce();
+    expect(JSON.parse(errors.mock.calls[0][0])).toMatchObject({ event: "provider.call", provider: "openai", outcome: "cancelled" });
   });
 });
 

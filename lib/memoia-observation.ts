@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { MemoiaError, type MemoiaClient } from "@jianify/memoia";
-import { bytes, diagnose, integer, integerMetrics, measureResponse, providerCall, queryFields, record, safeFieldKey, safeString, type Fields } from "./provider-observation";
+import { bytes, diagnose, integer, integerMetrics, measureResponse, providerCall, queryFields, record, reportedProviderErrors, safeFieldKey, safeString, type Fields } from "./provider-observation";
 
 const user = "/api/users/:uid";
 const project = "/api/projects/:project_id";
@@ -41,6 +41,12 @@ const routes = [
   [`${project}/legacy-token/rotate`, "POST", "key.rotate_legacy"],
 ].map(([template, methods, operations]) => ({ template, methods: methods.split(" "), operations: operations.split(" "),
   pattern: new RegExp(`^${template.replaceAll(/:\w+/g, "[^/]+")}$`) }));
+
+// Project access/configuration, permanent erasure, evidence corrections and explicit recovery.
+const auditedOperations = new Set([
+  "project.create", "project.update", "key.create", "key.revoke", "config.update",
+  "user.forget", "source.delete_messages", "fact.update", "fact.delete", "operation.retry",
+]);
 
 // These SDK fields contain content or opaque caller data at the DTO boundary.
 const privateFields = new Set(("content context title summary keywords event_time location interpretation event_tip tag value " +
@@ -179,7 +185,9 @@ function finish(attempt: Attempt, error?: unknown, retrying = false, result?: un
     ...(attempt.bodyError ? { error_phase: "response_body", response_body_error: attempt.bodyError } : {}),
     error: { code, type: error || retrying ? "MemoiaError" : null, message: httpFailed ? `Upstream HTTP ${status}` : null } }));
   if (dto) attempt.call.assign(() => ({ response: metadata(dto, attempt.operation ?? null) }));
-  attempt.call.finish(outcome, outcome !== "completed" && outcome !== "accepted", attempt.durationMs);
+  attempt.call.finish(outcome, {
+    durationMs: attempt.durationMs, critical: auditedOperations.has(attempt.operation ?? ""),
+  });
 }
 
 /** The vendored SDK's request method owns deadline, retry and result validation.
@@ -199,7 +207,10 @@ export function observeMemoiaClient<T extends MemoiaClient>(client: T): T {
         const attempt = scope.current;
         if (attempt) {
           const cancelledInBackoff = error instanceof MemoiaError && error.code === "CANCELLED" && attempt.code !== undefined;
-          diagnose(() => finish(attempt, cancelledInBackoff ? undefined : error, cancelledInBackoff));
+          diagnose(() => {
+            finish(attempt, cancelledInBackoff ? undefined : error, cancelledInBackoff);
+            if (error instanceof Error) reportedProviderErrors.add(error);
+          });
         }
         throw error;
       }
