@@ -8,7 +8,13 @@ RUN npm install -g pnpm@10.12.4
 FROM base AS deps
 COPY package.json pnpm-lock.yaml .npmrc ./
 COPY vendor/ ./vendor/
-RUN pnpm install --frozen-lockfile
+RUN pnpm install --frozen-lockfile \
+    && mkdir -p /app/LICENSES/jianify-memoia-0.13.0 \
+    && cp -RL /app/node_modules/@jianify/memoia/LICENSES \
+             /app/node_modules/@jianify/memoia/LICENSE \
+             /app/node_modules/@jianify/memoia/NOTICE \
+             /app/node_modules/@jianify/memoia/THIRD_PARTY_NOTICES \
+             /app/LICENSES/jianify-memoia-0.13.0/
 
 FROM base AS builder
 COPY --from=deps /app/node_modules ./node_modules
@@ -23,7 +29,8 @@ LABEL org.opencontainers.image.source="https://github.com/jianify-llc/memoia-ins
       org.opencontainers.image.revision="${SOURCE_REVISION}" \
       org.opencontainers.image.licenses="MIT"
 RUN addgroup -S -g 1001 nextjs && adduser -S -u 1001 -G nextjs nextjs
-COPY LICENSE ./LICENSE
+COPY LICENSE NOTICE ./
+COPY --from=deps /app/LICENSES/jianify-memoia-0.13.0 ./LICENSES/jianify-memoia-0.13.0/
 COPY --from=builder /app/public ./public
 COPY --from=builder --chown=nextjs:nextjs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nextjs /app/.next/static ./.next/static

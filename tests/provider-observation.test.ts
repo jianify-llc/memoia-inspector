@@ -369,7 +369,7 @@ describe("Memoia and Access observation", () => {
     const source = { source_id: "source-1", legacy: false, created_at, message_ids: ["message-1"], deleted_message_ids: [],
       blobs: [], evidence: [evidence], next_message_offset: null, next_blob_offset: null, next_evidence_offset: null };
     const send = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json({ project_id: "test", events: [row], next_cursor: canary, first_recorded_date: "2026-12-07" }))
+      .mockResolvedValueOnce(Response.json({ project_id: "test", events: [{ ...row, usage_tag: "private_usage" }], next_cursor: canary, first_recorded_date: "2026-12-07" }))
       .mockResolvedValueOnce(Response.json({ profiles: [{ ...profile, fact_ids: [uid], score: 0 }] }))
       .mockResolvedValueOnce(Response.json({ facts: [fact] }))
       .mockResolvedValueOnce(Response.json(event))
@@ -392,21 +392,22 @@ describe("Memoia and Access observation", () => {
       await client.getContext(uid, { query: canary });
       await client.getUser(uid);
     });
-    for (const label of [canary, sourceMessageId, timeMessageId]) {
+    for (const label of [canary, sourceMessageId, timeMessageId, "private_usage"]) {
       expect(JSON.stringify(spans ?? lines)).not.toContain(label);
     }
     if (spans) {
       expect(events()).toEqual([]);
       expect(spans).toHaveLength(8);
-      expect(spans[0]).toMatchObject({ "response.usage.0.model": row.model,
+      expect(spans[0]).toMatchObject({ "response.usage.0.has_usage_tag": true, "response.usage.0.model": row.model,
         "response.usage.0.service_tier": row.service_tier, "response.usage.0.occurred_at": row.occurred_at });
+      expect(spans[4]).toMatchObject({ operation: "source.get", route_template: "/api/users/:uid/sources/detail/by-id" });
       expect(spans[2]).toMatchObject({ "response.facts.0.evidence.source_messages.0.has_message_id": true,
         "response.facts.0.evidence.fact_time.evidence.0.has_message_id": true });
       return;
     }
     expect(events()).toHaveLength(8);
     expect(events()[0]).toMatchObject({ operation: "usage.list_events", request: { has_cursor: true },
-      response: { has_next_cursor: true, usage_row_count: 1, usage: { 0: row } } });
+      response: { has_next_cursor: true, usage_row_count: 1, usage: { 0: { ...row, has_usage_tag: true } } } });
     expect(events()[1]).toMatchObject({ request: { topic, sub_topic, has_query: true },
       response: { profiles_count: 1, profiles: { 0: { id: uid, topic, sub_topic, score: 0, source_ids_count: 1, fact_ids_count: 1 } } } });
     expect(events()[2]).toMatchObject({ response: { facts: { 0: { score: 0.7,
@@ -487,7 +488,33 @@ describe("Memoia and Access observation", () => {
     expect(lines.join()).not.toContain(canary);
   });
 
-  it("locks the 0.12.0 runtime request signature and matches the native error and retry mapping", async () => {
+  it.each(["Worker", "Node"])("logs only batch counts and usage tag presence in %s", async runtime => {
+    const key = "private_group";
+    const usage_tag = "private_usage";
+    const operation = { operation_id: uid, source_id: null, blob_id: null, kind: "flush", status: "processing", result: null, error: null };
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ results: [{ key, profiles: [] }] }))
+      .mockResolvedValueOnce(Response.json({ ...operation, flush: { operation_id: uid, status: "pending", blob_ids: [],
+        available_at: null, attempts: 0, error: null, retryable: false } }, { status: 202 }))
+      .mockResolvedValueOnce(Response.json({ ...operation, source_id: canary, blob_id: canary, kind: "fact_flush" }, { status: 202 }))
+      .mockResolvedValueOnce(Response.json({ detail: { code: "missing" } }, { status: 404 }));
+    const client = observeMemoiaClient(new MemoiaClient({ baseUrl: "https://fixture.invalid", apiKey: canary,
+      fetch: observeMemoiaTransport("http", send) }));
+    const spans = runtime === "Worker" ? captureSpans() : undefined;
+    await withProviderInvocation(async () => {
+      await client.queryProfilesBatch(uid, { queries: [{ key, topics: [canary] }] });
+      await client.flushUser(uid, { idempotency_key: canary, usage_tag });
+      await client.flushBlob(uid, canary, { idempotency_key: canary, append_operation_ids: [uid], usage_tag });
+      await expect(client.getBlob(uid, canary)).rejects.toMatchObject({ status: 404 });
+    });
+    const calls = spans ?? events();
+    expect(calls.map(call => call.operation)).toEqual(["profile.query_batch", "maintenance.flush", "blob.flush", "blob.get"]);
+    expect(calls[0]).toMatchObject(spans ? { "request.queries_count": 1, "response.results_count": 1 }
+      : { request: { queries_count: 1 }, response: { results_count: 1 } });
+    for (const call of calls.slice(1, 3)) expect(call).toMatchObject(spans ? { "request.has_usage_tag": true } : { request: { has_usage_tag: true } });
+    for (const marker of [canary, key, usage_tag]) expect(JSON.stringify({ spans, lines })).not.toContain(marker);
+  });
+
+  it("locks the 0.13.0 runtime request signature and matches the native error and retry mapping", async () => {
     const baseUrl = "https://fixture.invalid", apiKey = canary;
     const conflict = () => Response.json({ detail: { code: "lease_lost", retryable: true, message: canary } }, { status: 409 });
     const rejected = () => Response.json({ detail: { code: "bad code!", retryable: true, message: canary } }, { status: 400 });
@@ -550,6 +577,7 @@ describe("Memoia and Access observation", () => {
       response_body_bytes: Buffer.byteLength(body), "request.limit": 1, "request.offset": 0, "request.order_by": "event_count",
       "request.has_search": true, "request.order_desc": false, has_access_auth: transport === "access_http",
       "response.users_count": 0, "response.count": 0 });
+    expect(spans[2]).toMatchObject({ operation: "operation.get_by_key", route_template: "/api/users/:uid/operations/by-key" });
     expect(spans[1]).toMatchObject({ transport, operation: "profile.delete", route_template: "/api/users/:uid/profiles/:profile_id", http_status: 204, response_body_bytes: 0 });
     expect(events()).toMatchObject([
       { transport, operation: "operation.get_by_key", http_status: 404, error: { code: "missing", message: "Upstream HTTP 404" } },
@@ -604,7 +632,12 @@ describe("Memoia and Access observation", () => {
     expect(events().map(row => row.operation)).toEqual(["project.create", "project.update", "key.create", "key.revoke",
       "config.update", "source.delete_messages", "fact.update", "fact.delete", "operation.retry", "user.forget"]);
     expect(events().map(row => row.provider_call_id)).toEqual(spans.map(span => span.provider_call_id));
-    expect(events()[5]).toMatchObject({ outcome: "accepted", request: { has_idempotency_key: true, message_ids_count: 1 },
+    const deletionUrl = new URL(String(send.mock.calls[5][0]));
+    expect(deletionUrl.pathname).toBe(`/api/users/${uid}/sources/messages/by-id`);
+    expect([...deletionUrl.searchParams]).toEqual([["source_id", canary]]);
+    expect(send.mock.calls[5][1]?.method).toBe("DELETE");
+    expect(JSON.parse(String(send.mock.calls[5][1]?.body))).toEqual({ idempotency_key: canary, message_ids: [canary] });
+    expect(events()[5]).toMatchObject({ route_template: "/api/users/:uid/sources/messages/by-id", outcome: "accepted", request: { has_idempotency_key: true, message_ids_count: 1 },
       response: { has_source_id: true, has_blob_id: true } });
     expect(events()[8]).toMatchObject({ outcome: "accepted", attempt: 1, max_attempts: 1 });
     expect(JSON.stringify(spans) + lines.join()).not.toContain(canary);

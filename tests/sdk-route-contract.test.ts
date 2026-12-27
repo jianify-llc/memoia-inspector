@@ -1,4 +1,5 @@
 vi.mock("@/lib/project-scope", () => ({ requestProjectScope: () => ({ endpoint: "https://memoia.example", projectId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" }) }));
+import { MemoiaClient } from "@jianify/memoia";
 import { beforeEach, expect, it, vi } from "vitest";
 
 const transport = vi.hoisted(() => vi.fn());
@@ -22,6 +23,64 @@ import { GET as provenance } from "@/app/api/memoia/user/[uid]/provenance/route"
 import { signChain } from "@/lib/playground-chain";
 
 beforeEach(() => { transport.mockReset(); });
+
+function expectRequest(call: unknown[], method: string, path: string, query: Record<string, string>, body?: unknown) {
+  const url = new URL(String(call[0]));
+  const init = call[1] as RequestInit;
+  expect(init.method).toBe(method);
+  expect(url.pathname).toBe(`/api/users/${uid}/${path}`);
+  expect([...url.searchParams].sort()).toEqual(Object.entries(query).sort());
+  expect(init.body == null ? undefined : JSON.parse(String(init.body))).toEqual(body);
+}
+
+const client = new MemoiaClient({ baseUrl: "https://contract.invalid", apiKey: "fixture", fetch: transport });
+
+it("round trips caller identifiers through all five query routes without moving write fields", async () => {
+  const id = "对话: +%?#&=";
+  const key = "key/" + id;
+  const operation = { operation_id: uid, source_id: id, blob_id: id, status: "processing", result: null, error: null };
+  const created_at = "2026-04-03T00:00:00Z";
+  const blob = { source_id: id, blob_id: id, created_at, status: "active", message_ids: [], event_ids: [] };
+  const detail = { source_id: id, created_at, legacy: false, message_ids: [], deleted_message_ids: [], blobs: [], evidence: [],
+    next_message_offset: null, next_blob_offset: null, next_evidence_offset: null };
+  const input = { idempotency_key: key, append_operation_ids: [uid], usage_tag: "fixture-1" };
+  transport.mockResolvedValueOnce(Response.json(operation))
+    .mockResolvedValueOnce(Response.json({ ...operation, kind: "fact_flush" }, { status: 202 }))
+    .mockResolvedValueOnce(Response.json(blob)).mockResolvedValueOnce(Response.json(detail));
+  await client.getOperationByKey(uid, key);
+  await client.flushBlob(uid, id, input);
+  await client.getBlob(uid, id);
+  await client.getSource(uid, id);
+  expectRequest(transport.mock.calls[0], "GET", "operations/by-key", { idempotency_key: key });
+  expectRequest(transport.mock.calls[1], "POST", "blobs/flush", { blob_id: id }, input);
+  expectRequest(transport.mock.calls[2], "GET", "blobs/detail/by-id", { blob_id: id });
+  expectRequest(transport.mock.calls[3], "GET", "sources/detail/by-id", { source_id: id });
+  for (const flag of [{}, { allow_model_calls: true }, { allow_model_calls: false }]) {
+    const deletion = { idempotency_key: id, message_ids: ["m"], ...flag };
+    transport.mockResolvedValueOnce(Response.json(operation));
+    await client.deleteMessages(uid, id, deletion);
+    expectRequest(transport.mock.calls.at(-1)!, "DELETE", "sources/messages/by-id", { source_id: id }, deletion);
+  }
+  expect(transport).toHaveBeenCalledTimes(7);
+});
+
+it("rejects source ID overrides, malformed model flags, tags and invalid batch queries before transport", () => {
+  const invalid = { code: "INVALID_INPUT" };
+  // @ts-expect-error The positional source ID cannot be overridden by pagination.
+  expect(() => client.getSource(uid, "right", undefined, { limit: 1, source_id: "wrong" })).toThrowError(expect.objectContaining(invalid));
+  // @ts-expect-error No string coercion for the deletion policy.
+  expect(() => client.deleteMessages(uid, "dialog", { idempotency_key: "key", message_ids: ["m"], allow_model_calls: "false" })).toThrow();
+  for (const usage_tag of ["", "Bad Tag", "x".repeat(33)]) {
+    const input = { idempotency_key: "key", usage_tag };
+    expect(() => client.flushUser(uid, input)).toThrow();
+    expect(() => client.flushBlob(uid, "dialog", { ...input, append_operation_ids: [uid] })).toThrow();
+  }
+  const q = { key: "one", topics: ["x"] };
+  for (const queries of [[], [q, q], [{ ...q, max_token_size: 6000 }, { ...q, key: "two", max_token_size: 6000 }], [{ key: "no-filter" }], Array.from({ length: 11 }, (_, i) => ({ ...q, key: String(i) }))]) {
+    expect(() => client.queryProfilesBatch(uid, { queries })).toThrow();
+  }
+  expect(transport).not.toHaveBeenCalled();
+});
 
 it("preserves usage completeness through server SDK validation and the same-origin API", async () => {
   const data = { usages: [{ date: "2026-10-09", total_input_token: 10, total_output_token: 5,
@@ -50,8 +109,8 @@ it("valid bounded source pages traverse real SDK request and response validation
     { params: Promise.resolve({ uid, source_id: "dialog" }) });
   expect(result.status).toBe(200);
   expect((await result.json()).data).toEqual(data);
-  const url = new URL(transport.mock.calls[0][0]);
-  expect(Object.fromEntries(url.searchParams)).toEqual({ limit: "20", message_offset: "50", blob_offset: "80", evidence_offset: "100" });
+  expectRequest(transport.mock.calls[0], "GET", "sources/detail/by-id",
+    { source_id: "dialog", limit: "20", message_offset: "50", blob_offset: "80", evidence_offset: "100" });
 });
 
 it("unrecognized page windows are rejected before network I/O", async () => {
@@ -93,7 +152,7 @@ it("validates flush status independently and recovers the original operation thr
   expect(String(transport.mock.calls[0][0])).toBe(`https://contract.invalid/api/users/${uid}/maintenance`);
   const receipt = { operation_id: flush.operation_id, kind: "flush", source_id: null, blob_id: null,
     status: "processing", result: null, error: null,
-    flush: { ...flush, status: "pending", attempts: 0, error: null } };
+    flush: { ...flush, status: "pending", attempts: 0, error: null, retryable: false } };
   transport.mockResolvedValue(Response.json(receipt));
   const response = await recoverMaintenance(new Request("http://localhost", {
     method: "POST", headers: { origin: "http://localhost", "content-type": "application/json" }, body: JSON.stringify({ operation_id: flush.operation_id }),
@@ -143,9 +202,8 @@ it("stages the session turn and seals its exact append without waiting for Fact 
   expect(sealed.status).toBe(202);
   expect((await sealed.json()).data).toEqual(receipt);
   expect(transport).toHaveBeenCalledTimes(2);
-  const request = JSON.parse(String(transport.mock.calls[1][1].body));
-  expect(request).toEqual({ idempotency_key: `playground:fact:${append.operation_id}`, append_operation_ids: [append.operation_id] });
-  expect(String(transport.mock.calls[1][0])).toContain(`/blobs/${encodeURIComponent(sourceId)}/flush`);
+  expectRequest(transport.mock.calls[1], "POST", "blobs/flush", { blob_id: sourceId },
+    { idempotency_key: `playground:fact:${append.operation_id}`, append_operation_ids: [append.operation_id] });
 });
 
 it.each(["append", "append-status", "seal", "status", "retry"])("rejects a previous user receipt for %s before any operation", async action => {
@@ -217,11 +275,11 @@ it.each(["append", "flush"])("confirms a lost %s acknowledgement using the origi
       if (lost === "append") throw new Error("lost acknowledgement");
       return Response.json(append, { status: 202 });
     }
-    if (path.endsWith("/flush")) {
+    if (path === `/api/users/${uid}/blobs/flush`) {
       if (lost === "flush") throw new Error("lost acknowledgement");
       return Response.json(flush, { status: 202 });
     }
-    if (options?.method === "GET" && path.includes("/operations/by-key/")) return Response.json(lost === "append" ? append : flush);
+    if (options?.method === "GET" && path === `/api/users/${uid}/operations/by-key`) return Response.json(lost === "append" ? append : flush);
     throw new Error(`Unexpected request ${path}`);
   });
   const signed = signChain({ projectId: project, userId: uid, sessionId: session }, "response", "a".repeat(64),
@@ -242,7 +300,10 @@ it.each(["append", "flush"])("confirms a lost %s acknowledgement using the origi
   const writes = transport.mock.calls.filter(([, init]) => init?.method === "POST");
   expect(writes).toHaveLength(2);
   const key = lost === "append" ? "playground:append:fixed" : `playground:fact:${append.operation_id}`;
-  expect(transport.mock.calls.some(([url]) => String(url).includes(encodeURIComponent(key)))).toBe(true);
+  expect(transport).toHaveBeenCalledTimes(3);
+  expectRequest(writes[1], "POST", "blobs/flush", { blob_id: sourceId },
+    { idempotency_key: `playground:fact:${append.operation_id}`, append_operation_ids: [append.operation_id] });
+  expectRequest(transport.mock.calls[lost === "append" ? 1 : 2], "GET", "operations/by-key", { idempotency_key: key });
 });
 
 it("rejects malformed maintenance progress and never fabricates an up-to-date state", async () => {

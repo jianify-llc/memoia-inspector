@@ -1,0 +1,11 @@
+Memoia Inspector retains its MIT license (see LICENSE).
+
+The bundled @jianify/memoia@0.13.0 SDK is distributed separately under the
+terms in vendor/jianify-memoia-0.13.0-c08cb8e97d33.tgz. Its Jianify code
+and generated bindings use MITNC-1.0. The SDK also includes the Apache-2.0
+license for upstream Memobase and MIT notices for validator helpers.
+
+The Docker image includes the SDK's LICENSE, NOTICE, THIRD_PARTY_NOTICES
+and LICENSES/Apache-2.0-Memobase.txt in /app/LICENSES/jianify-memoia-0.13.0/.
+Earlier SDK archives, including 0.12.0, retain their packaged licenses
+and third-party notices.

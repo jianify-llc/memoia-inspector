@@ -1,5 +1,7 @@
 import { MemoiaClient, MemoiaError } from "@jianify/memoia";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -44,5 +46,31 @@ describe("actual frozen SDK and current source evidence contract", () => {
     const copy = dockerfile.indexOf("COPY vendor/ ./vendor/");
     expect(copy).toBeGreaterThan(0);
     expect(dockerfile.indexOf("RUN pnpm install --frozen-lockfile")).toBeGreaterThan(copy);
+  });
+
+  it("copies the SDK license bundle intact into the runner, including the Apache license", () => {
+    const dockerfile = readFileSync(resolve(__dirname, "../Dockerfile"), "utf8");
+    const target = "LICENSES/jianify-memoia-0.13.0";
+    const deps = dockerfile.split("FROM base AS deps")[1].split("FROM base AS builder")[0];
+    const runner = dockerfile.split(" AS runner")[1];
+    expect(runner).toContain(`COPY --from=deps /app/${target} ./${target}/`);
+    const source = resolve(__dirname, "../node_modules/@jianify/memoia");
+    const output = mkdtempSync(resolve(tmpdir(), "sdk-license-"));
+    try {
+      const args = deps.split("&& cp ")[1].replaceAll("\\", "").trim().split(/\s+/);
+      expect(args.shift()).toBe("-RL");
+      expect(args.pop()).toBe(`/app/${target}/`);
+      const files = args.map(arg => arg.replace("/app/node_modules/@jianify/memoia", source));
+      execFileSync("cp", ["-RL", ...files, output]);
+      const intact = (name: string) => {
+        const bytes = readFileSync(resolve(output, name));
+        return bytes.length > 0 && bytes.equals(readFileSync(resolve(source, name)));
+      };
+      for (const name of ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES", "LICENSES/Apache-2.0-Memobase.txt"]) {
+        expect(intact(name)).toBe(true);
+        writeFileSync(resolve(output, name), "");
+        expect(intact(name)).toBe(false);
+      }
+    } finally { rmSync(output, { recursive: true }); }
   });
 });
