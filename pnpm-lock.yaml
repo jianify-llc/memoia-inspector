@@ -39,8 +39,8 @@ importers:
         specifier: ^5.9.2
         version: 5.9.2(@standard-schema/spec@1.1.0)(react-hook-form@7.91.0(@types/react@19.3.0)(react@19.1.9))(zod@4.6.7)
       '@jianify/memoia':
-        specifier: file:vendor/jianify-memoia-0.12.0-35cc1afbf406.tgz
-        version: file:vendor/jianify-memoia-0.12.0-35cc1afbf406.tgz
+        specifier: file:vendor/jianify-memoia-0.13.0-c08cb8e97d33.tgz
+        version: file:vendor/jianify-memoia-0.13.0-c08cb8e97d33.tgz
       '@next/third-parties':
         specifier: 15.5.31
         version: 15.5.31(next@15.5.31(@opentelemetry/api@1.9.0)(@types/node@24.19.2)(react-dom@19.1.9(react@19.1.9))(react@19.1.9))(react@19.1.9)
@@ -1144,9 +1144,9 @@ packages:
   '@isaacs/nonrecursive-glob-match@1.1.0':
     resolution: {integrity: sha512-GPm/Dbvk5RLmhRnxXIa7nTpK0xtl4E0wj0MslsuNiJ1FIROU+2+9lgUC/dgF7Ey4QCWhfEsgxilMRMCdHPfDfw==}
 
-  '@jianify/memoia@file:vendor/jianify-memoia-0.12.0-35cc1afbf406.tgz':
-    resolution: {integrity: sha512-sTjPocva6RHNGTGyO3Ky5FKUpFiP03weM5USrs5xYfBJw3TxDX02nAou9PYe//I0haXUDLOkZzAPPNvVFHpJUA==, tarball: file:vendor/jianify-memoia-0.12.0-35cc1afbf406.tgz}
-    version: 0.12.0
+  '@jianify/memoia@file:vendor/jianify-memoia-0.13.0-c08cb8e97d33.tgz':
+    resolution: {integrity: sha512-TY8cUTJJ2DQumMdH91koC/MOyzQKfz1WC1Hcg60HtQkb6xLJ1eyTramjqWLrR/3lzcWAH+J1Rog4hbAcNA5+rQ==, tarball: file:vendor/jianify-memoia-0.13.0-c08cb8e97d33.tgz}
+    version: 0.13.0
     engines: {node: '>=22'}
 
   '@jridgewell/gen-mapping@0.3.13':
@@ -6455,7 +6455,7 @@ snapshots:
 
   '@isaacs/nonrecursive-glob-match@1.1.0': {}
 
-  '@jianify/memoia@file:vendor/jianify-memoia-0.12.0-35cc1afbf406.tgz': {}
+  '@jianify/memoia@file:vendor/jianify-memoia-0.13.0-c08cb8e97d33.tgz': {}
 
   '@jridgewell/gen-mapping@0.3.13':
     dependencies:

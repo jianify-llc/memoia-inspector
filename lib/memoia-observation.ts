@@ -12,23 +12,24 @@ const routes = [
   ["/api/users", "GET POST", "user.list user.create"],
   [user, "GET DELETE", "user.get user.forget"],
   [`${user}/blobs`, "POST", "blob.import"],
-  [`${user}/blobs/:blob_id`, "GET", "blob.get"],
-  [`${user}/blobs/:blob_id/flush`, "POST", "blob.flush"],
+  [`${user}/blobs/detail/by-id`, "GET", "blob.get"],
+  [`${user}/blobs/flush`, "POST", "blob.flush"],
   [`${user}/flush`, "POST", "maintenance.flush"],
   [`${user}/operations`, "GET", "operation.list"],
-  [`${user}/operations/by-key/:key`, "GET", "operation.get_by_key"],
+  [`${user}/operations/by-key`, "GET", "operation.get_by_key"],
   [`${user}/operations/:operation_id`, "GET", "operation.get"],
   [`${user}/operations/:operation_id/retry`, "POST", "operation.retry"],
   [`${user}/maintenance`, "GET", "maintenance.get"],
   [`${user}/sources`, "GET", "source.list"],
-  [`${user}/sources/:source_id`, "GET", "source.get"],
-  [`${user}/sources/:source_id/messages`, "DELETE", "source.delete_messages"],
+  [`${user}/sources/detail/by-id`, "GET", "source.get"],
+  [`${user}/sources/messages/by-id`, "DELETE", "source.delete_messages"],
   [`${user}/facts/query`, "POST", "fact.query"],
   [`${user}/facts/:fact_id`, "PUT DELETE", "fact.update fact.delete"],
   [`${user}/history`, "GET", "history.list"],
   [`${user}/search`, "POST", "memory.search"],
   [`${user}/context`, "POST", "memory.context"],
   [`${user}/profiles`, "GET POST", "profile.list profile.create"],
+  [`${user}/profiles/batch`, "POST", "profile.query_batch"],
   [`${user}/profiles/query`, "POST", "profile.query"],
   [`${user}/profiles/:profile_id`, "GET PATCH DELETE", "profile.get profile.update profile.delete"],
   [`${user}/events`, "GET POST", "event.list event.create"],
@@ -52,7 +53,7 @@ const auditedOperations = new Set([
 const privateFields = new Set(("content context title summary keywords event_time location interpretation event_tip tag value " +
   "visual_description subject reporter reason expression query search cursor next_cursor profile_config " +
   "attributes metadata data additional_fields name token api_key secret password email message").split(" "));
-const callerIds = new Set(["message_id", "source_id", "blob_id", "idempotency_key", "request_key"]);
+const presenceOnly = new Set(["message_id", "source_id", "blob_id", "idempotency_key", "request_key", "usage_tag"]);
 const callerIdLists = new Set(["message_ids", "source_ids", "blob_ids"]);
 const presence: Readonly<Record<string, string>> = { cursor: "has_cursor", next_cursor: "has_next_cursor",
   search: "has_search", query: "has_query",
@@ -75,7 +76,7 @@ function projectDto(source: Fields, budget: { left: number; omitted: boolean }, 
     if (budget.left-- <= 0) { budget.omitted = true; break; }
     const value = source[key];
     if (!safeFieldKey(key)) continue;
-    if (callerIds.has(key)) {
+    if (presenceOnly.has(key)) {
       out[`has_${key}`] = Boolean(value);
       continue;
     }
@@ -115,6 +116,10 @@ function projectDto(source: Fields, budget: { left: number; omitted: boolean }, 
 }
 
 function metadata(source: Fields, operation: string | null, request = false): Fields {
+  if (operation === "profile.query_batch") {
+    const key = request ? "queries" : "results";
+    return { [`${key}_count`]: Array.isArray(source[key]) ? source[key].length : null };
+  }
   const budget = { left: 2048, omitted: false };
   // UserData allows arbitrary user fields alongside the SDK's resource metadata.
   const openUserData = operation === "user.get" && !request || operation === "user.create" && request;

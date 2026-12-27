@@ -323,7 +323,7 @@ describe("sample import & diagnostic routes when enabled", () => {
     expect(transport).toHaveBeenCalledTimes(1);
   });
 
-  it("POST /api/memoia/user/[uid]/blobs/flush forwards blob_id in path and preserves idempotency boundary", async () => {
+  it("POST /api/memoia/user/[uid]/blobs/flush forwards blob_id in query and preserves idempotency boundary", async () => {
     const processingOp = {
       operation_id: factOpId,
       kind: "fact_flush",
@@ -345,9 +345,11 @@ describe("sample import & diagnostic routes when enabled", () => {
     );
     expect(res.status).toBe(202);
     expect((await res.json()).data).toEqual(processingOp);
-    expect(String(transport.mock.calls[1][0])).toBe(
-      `${endpoint}/api/users/${uid}/blobs/${encodeURIComponent(sourceId)}/flush`
-    );
+    const url = new URL(String(transport.mock.calls[1][0]));
+    expect(url.origin).toBe(endpoint);
+    expect(url.pathname).toBe(`/api/users/${uid}/blobs/flush`);
+    expect(transport.mock.calls[1][1].method).toBe("POST");
+    expect([...url.searchParams]).toEqual([["blob_id", sourceId]]);
     expect(JSON.parse(String(transport.mock.calls[1][1].body))).toEqual({
       idempotency_key: "accept:fact:1",
       append_operation_ids: [appendOpId],
